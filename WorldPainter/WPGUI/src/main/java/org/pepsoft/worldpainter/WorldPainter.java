@@ -23,6 +23,7 @@ import org.slf4j.LoggerFactory;
 import javax.imageio.ImageIO;
 import javax.swing.*;
 import java.awt.*;
+import java.awt.event.HierarchyEvent;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseMotionListener;
 import java.awt.geom.AffineTransform;
@@ -65,6 +66,36 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
         setOpaque(true);
         addMouseMotionListener(this);
         enableInputMethods(false);
+        // A view which is not in a window (in an area of another workspace, say) cannot draw tiles, so it only notes
+        // that the map changed meanwhile, and draws everything again when it is shown
+        addHierarchyListener(event -> {
+            if (((event.getChangeFlags() & HierarchyEvent.DISPLAYABILITY_CHANGED) != 0) && isDisplayable() && changedWhileHidden) {
+                changedWhileHidden = false;
+                SwingUtilities.invokeLater(() -> {
+                    if (isDisplayable()) {
+                        refreshTiles();
+                    }
+                });
+            }
+        });
+    }
+
+    @Override
+    public void refresh(org.pepsoft.util.swing.TileProvider tileProvider, int x, int y) {
+        if (isDisplayable()) {
+            super.refresh(tileProvider, x, y);
+        } else {
+            changedWhileHidden = true;
+        }
+    }
+
+    @Override
+    public void refresh(org.pepsoft.util.swing.TileProvider tileProvider, Set<Point> coords) {
+        if (isDisplayable()) {
+            super.refresh(tileProvider, coords);
+        } else {
+            changedWhileHidden = true;
+        }
     }
 
     public WorldPainter(Dimension dimension, ColourScheme colourScheme, CustomBiomeManager customBiomeManager) {
@@ -195,7 +226,7 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
         if (drawWalkingDistance != this.drawWalkingDistance) {
             this.drawWalkingDistance = drawWalkingDistance;
             firePropertyChange("drawWalkingDistance", !drawWalkingDistance, drawWalkingDistance);
-            final int scaledRadius = (dimension != null) ? (int) Math.ceil(DAY_NIGHT_WALK_DISTANCE_RADIUS / dimension.getScale()) : DAY_NIGHT_WALK_DISTANCE_RADIUS;
+            final int scaledRadius = (dimension != null) ? (int) Math.ceil(getLargestWalkingDistance() / dimension.getScale()) : getLargestWalkingDistance();
             repaintWorld(mouseX - scaledRadius, mouseY - scaledRadius, (2 * scaledRadius) + 1, (2 * scaledRadius) + 1);
         }
     }
@@ -336,6 +367,25 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
         return unmodifiableSet(hiddenLayers);
     }
 
+    /**
+     * Show (in a faded "ghost" style) the biomes Minecraft will generate around the map, or stop showing them.
+     *
+     * @param source The biome generator for the world seed, or {@code null} to stop showing the surroundings.
+     * @param margin The width in blocks of the area around the map to show.
+     */
+    public void setSurroundings(org.pepsoft.worldpainter.vanilla.VanillaBiomeSource source, int margin) {
+        surroundingsSource = source;
+        surroundingsMargin = margin;
+        refreshTiles();
+    }
+
+    /**
+     * The provider currently showing the surroundings of the map, if any.
+     */
+    public org.pepsoft.worldpainter.vanilla.SurroundingsTileProvider getSurroundings() {
+        return surroundings;
+    }
+
     public void refreshTiles() {
         if (dimension != null) {
             int biomeAlgorithm = -1;
@@ -361,14 +411,27 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
                     }
                 }
             }
-            if (biomeAlgorithm != -1) {
+            if ((surroundingsSource != null) && (anchor.equals(NORMAL_DETAIL)) && (dimension.getTileCount() > 0)) {
+                // Show the terrain Minecraft will generate around the map
+                surroundings = new org.pepsoft.worldpainter.vanilla.SurroundingsTileProvider(surroundingsSource, dimension, surroundingsMargin, colourScheme, drawContours, contourSeparation, lightOrigin);
+                setTileProvider(LAYER_BIOMES, surroundings);
+            } else if (biomeAlgorithm != -1) {
+                surroundings = null;
                 final BiomesTileProvider biomesTileProvider = new BiomesTileProvider(biomeAlgorithm, minecraftSeed, colourScheme, 0, true);
                 setTileProvider(LAYER_BIOMES, biomesTileProvider);
             } else {
+                surroundings = null;
                 removeTileProvider(LAYER_BIOMES);
             }
 
             tileProvider = new WPTileProvider(dimension, colourScheme, customBiomeManager, hiddenLayers, drawContours, contourSeparation, lightOrigin, true, null, backgroundDimension == null, colourRamp);
+            if (viewMode == TileRenderer.ViewMode.HEIGHT) {
+                // The colours run from the lowest to the highest land as it is now
+                final float[] oldHeightRange = heightRange;
+                heightRange = TileRenderer.measureLandHeights(dimension);
+                firePropertyChange("heightRange", oldHeightRange, heightRange);
+            }
+            tileProvider.setViewMode(viewMode, heightRange[0], heightRange[1]);
             setTileProvider(LAYER_DETAILS, tileProvider);
 
             if (backgroundDimension != null) {
@@ -444,6 +507,8 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
         tileRenderer.setContourSeparation(contourSeparation);
         tileRenderer.setHiddenLayers(hiddenLayers);
         tileRenderer.setLightOrigin(lightOrigin);
+        tileRenderer.setViewMode(viewMode);
+        tileRenderer.setHeightRange(heightRange[0], heightRange[1]);
         int xOffset = dimension.getLowestX(), yOffset = dimension.getLowestY();
         BufferedImage image = new BufferedImage(dimension.getWidth() << TILE_SIZE_BITS, dimension.getHeight() << TILE_SIZE_BITS, BufferedImage.TYPE_INT_ARGB);
         for (Tile tile: dimension.getTiles()) {
@@ -466,6 +531,34 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
         return lightOrigin;
     }
     
+    public TileRenderer.ViewMode getViewMode() {
+        return viewMode;
+    }
+
+    /**
+     * Set what the map shows: the terrain and layers as painted, or the height, slope, biome or relief of the land on
+     * its own. Setting {@link TileRenderer.ViewMode#HEIGHT} again fits its colours to the heights of the land as they
+     * are now.
+     */
+    public void setViewMode(TileRenderer.ViewMode viewMode) {
+        if (viewMode == null) {
+            throw new NullPointerException();
+        }
+        final TileRenderer.ViewMode oldViewMode = this.viewMode;
+        if ((viewMode != oldViewMode) || (viewMode == TileRenderer.ViewMode.HEIGHT)) {
+            this.viewMode = viewMode;
+            refreshTiles();
+            firePropertyChange("viewMode", oldViewMode, viewMode);
+        }
+    }
+
+    /**
+     * The heights between which the colours of {@link TileRenderer.ViewMode#HEIGHT} run, lowest first.
+     */
+    public float[] getHeightRange() {
+        return heightRange.clone();
+    }
+
     public void setLightOrigin(LightOrigin lightOrigin) {
         if (lightOrigin == null) {
             throw new NullPointerException();
@@ -593,11 +686,7 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
         }
         Rectangle repaintArea = null; // The repaint area in world coordinates relative to the mouse position
         if (drawBrush) {
-            if (brushShape != BrushShape.CUSTOM) {
-                repaintArea = new Rectangle(-effectiveRadius, -effectiveRadius, effectiveRadius * 2 + 1, effectiveRadius * 2 + 1);
-            } else {
-                repaintArea = customBrushShape.getBounds();
-            }
+            repaintArea = brushArea();
         }
         if (dimension != null) {
             if (drawViewDistance) {
@@ -610,7 +699,7 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
                 }
             }
             if (drawWalkingDistance) {
-                final int scaledRadius = (int) Math.ceil(viewDistance / dimension.getScale());
+                final int scaledRadius = (int) Math.ceil(getLargestWalkingDistance() / dimension.getScale());
                 Rectangle walkingDistanceArea = new Rectangle(-scaledRadius, -scaledRadius, scaledRadius * 2, scaledRadius * 2);
                 if (repaintArea != null) {
                     repaintArea = repaintArea.union(walkingDistanceArea);
@@ -721,6 +810,9 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
                 if (drawOverlays) {
                     drawOverlays(g2);
                 }
+                if (toolOverlay != null) {
+                    toolOverlay.paint(g2, scale);
+                }
                 if (drawBrush || drawViewDistance || drawWalkingDistance) {
                     g2.setColor(Color.BLACK);
                     g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
@@ -739,6 +831,25 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
                 g2.setFont(savedFont);
             }
         }
+    }
+
+    /**
+     * Set something which a tool draws over the map, such as the points of a path being laid out, or {@code null}.
+     */
+    public void setToolOverlay(ToolOverlay toolOverlay) {
+        this.toolOverlay = toolOverlay;
+        repaint();
+    }
+
+    /**
+     * Draws over the map, in world coordinates (one unit is one block).
+     */
+    public interface ToolOverlay {
+        /**
+         * @param g2 The graphics, transformed to world coordinates.
+         * @param scale The number of pixels per block.
+         */
+        void paint(Graphics2D g2, float scale);
     }
 
     private void drawBrushEtc(Graphics2D g2, float scale, boolean dashed) {
@@ -773,6 +884,18 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
                     }
                     break;
                 case BITMAP:
+                    // The actual shape of the brush (including its rotation), if it is known
+                    final Shape outline = getBrushOutline();
+                    if (outline != null) {
+                        final AffineTransform transform = g2.getTransform();
+                        try {
+                            g2.translate(mouseX, mouseY);
+                            g2.draw(outline);
+                        } finally {
+                            g2.setTransform(transform);
+                        }
+                        break;
+                    }
                     final int arrowSize = radius / 2;
                     if (brushRotation == 0) {
                         g2.drawRect(mouseX - radius, mouseY - radius, diameter, diameter);
@@ -821,16 +944,35 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
             if (dashed) {
                 g2.setStroke(new BasicStroke(onePixel, CAP_SQUARE, JOIN_MITER, 10.0f, new float[] { 19 * onePixel, 21 * onePixel }, 0));
             }
-            int scaledRadius = (int) Math.ceil(DAY_NIGHT_WALK_DISTANCE_RADIUS / dimension.getScale());
-            g2.drawOval(mouseX - scaledRadius, mouseY - scaledRadius, scaledRadius * 2, scaledRadius * 2);
-            setFont(NORMAL_FONT.deriveFont(10 * onePixel));
-            g2.drawString("day + night", mouseX - scaledRadius + onePixel * 3, mouseY);
-            scaledRadius = (int) Math.ceil(DAY_WALK_DISTANCE_RADIUS / dimension.getScale());
-            g2.drawOval(mouseX - scaledRadius, mouseY - scaledRadius, scaledRadius * 2, scaledRadius * 2);
-            g2.drawString("1 day", mouseX - scaledRadius + onePixel * 3, mouseY);
-            scaledRadius = (int) Math.ceil(FIVE_MINUTE_WALK_DISTANCE_RADIUS / dimension.getScale());
-            g2.drawOval(mouseX - scaledRadius, mouseY - scaledRadius, scaledRadius * 2, scaledRadius * 2);
-            g2.drawString("5 min.", mouseX - scaledRadius + onePixel * 3, mouseY);
+            g2.setFont(NORMAL_FONT.deriveFont(10 * onePixel));
+            final FontMetrics fontMetrics = g2.getFontMetrics();
+            // From the smallest out; on large maps also the distances walked in several days and nights, as far as it
+            // takes to cross the map. A label is left out where the ring is too close to the one inside it for it to
+            // fit, as when zoomed out far
+            final int days = getWalkingDays();
+            int previousRadius = 0;
+            for (int ring = -2; ring <= days; ring++) {
+                final int radius;
+                final String label;
+                if (ring == -2) {
+                    radius = FIVE_MINUTE_WALK_DISTANCE_RADIUS;
+                    label = "5 min.";
+                } else if (ring == -1) {
+                    radius = DAY_WALK_DISTANCE_RADIUS;
+                    label = "1 day";
+                } else if (ring == 0) {
+                    continue;
+                } else {
+                    radius = ring * DAY_NIGHT_WALK_DISTANCE_RADIUS;
+                    label = (ring == 1) ? "day + night" : (ring + " days + nights");
+                }
+                final int scaledRadius = (int) Math.ceil(radius / dimension.getScale());
+                g2.drawOval(mouseX - scaledRadius, mouseY - scaledRadius, scaledRadius * 2, scaledRadius * 2);
+                if ((scaledRadius - previousRadius) >= (fontMetrics.stringWidth(label) + onePixel * 6)) {
+                    g2.drawString(label, mouseX - scaledRadius + onePixel * 3, mouseY);
+                }
+                previousRadius = scaledRadius;
+            }
         }
     }
 
@@ -840,12 +982,62 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
      * @return The bounds of the brush.
      */
     private Rectangle getBrushBounds() {
+        final Rectangle bounds = brushArea();
+        bounds.translate(mouseX, mouseY);
+        return bounds;
+    }
+
+    /**
+     * How many days and nights of walking the walking distances show: one, or on large maps as many as it takes to
+     * walk across the map, up to {@link #MAX_WALKING_DAYS}.
+     */
+    private int getWalkingDays() {
+        if (dimension == null) {
+            return 1;
+        }
+        final long sizeInBlocks = (long) Math.ceil(Math.max(dimension.getWidth(), dimension.getHeight()) * TILE_SIZE * dimension.getScale());
+        return (int) Math.max(1, Math.min(MAX_WALKING_DAYS, (sizeInBlocks + DAY_NIGHT_WALK_DISTANCE_RADIUS - 1) / DAY_NIGHT_WALK_DISTANCE_RADIUS));
+    }
+
+    /**
+     * The radius in blocks of the largest walking distance which is drawn.
+     */
+    private int getLargestWalkingDistance() {
+        return getWalkingDays() * DAY_NIGHT_WALK_DISTANCE_RADIUS;
+    }
+
+    /**
+     * The area covered by what is drawn for the brush, relative to the mouse position: for a brush made from an image,
+     * the bounds of its outline as drawn (see {@link #getBrushOutline()}), which may reach a little further than its
+     * nominal square when it is rotated.
+     */
+    private Rectangle brushArea() {
         if (brushShape == BrushShape.CUSTOM) {
-            Rectangle bounds = customBrushShape.getBounds();
-            bounds.translate(mouseX, mouseY);
-            return bounds;
+            return customBrushShape.getBounds();
+        }
+        final Rectangle area = new Rectangle(-effectiveRadius, -effectiveRadius, effectiveRadius * 2 + 1, effectiveRadius * 2 + 1);
+        if (brushShape == BrushShape.BITMAP) {
+            final Shape outline = getBrushOutline();
+            if (outline != null) {
+                final Rectangle bounds = outline.getBounds();
+                bounds.grow(1, 1);
+                area.add(bounds);
+            }
+        }
+        return area;
+    }
+
+    /**
+     * The outline of the shape of the brush of the current tool, relative to the mouse position, or {@code null} if it
+     * is not known.
+     */
+    private Shape getBrushOutline() {
+        final App app = App.getInstanceIfExists();
+        final org.pepsoft.worldpainter.operations.Operation operation = (app != null) ? app.getActiveOperation() : null;
+        if ((operation instanceof org.pepsoft.worldpainter.operations.BrushOperation) && (((org.pepsoft.worldpainter.operations.BrushOperation) operation).getBrush() != null) && (radius > 0)) {
+            return org.pepsoft.worldpainter.brushes.BrushOutline.of(((org.pepsoft.worldpainter.operations.BrushOperation) operation).getBrush(), radius);
         } else {
-            return new Rectangle(mouseX - effectiveRadius, mouseY - effectiveRadius, effectiveRadius * 2 + 1, effectiveRadius * 2 + 1);
+            return null;
         }
     }
 
@@ -1067,6 +1259,7 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
     private Dimension dimension, backgroundDimension; // TODO make this more generic
     private int mouseX, mouseY, radius, effectiveRadius, contourSeparation, brushRotation, backgroundDimensionZoom,
             viewDistance;
+    private ToolOverlay toolOverlay;
     private boolean drawBrush, drawOverlays, drawContours, drawViewDistance, drawWalkingDistance,
             drawMinecraftBorder = true, drawBorders = true, drawBiomes = true;
     private BrushShape brushShape;
@@ -1076,15 +1269,39 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
     private Shape customBrushShape;
     private OverlayType overlayType;
     private ColourRamp colourRamp;
+    private TileRenderer.ViewMode viewMode = TileRenderer.ViewMode.TERRAIN;
+    private float[] heightRange = {org.pepsoft.minecraft.Constants.DEFAULT_WATER_LEVEL, org.pepsoft.minecraft.Constants.DEFAULT_WATER_LEVEL + 64};
     private Timer repaintTimer;
 
     private static final int FIVE_MINUTE_WALK_DISTANCE_RADIUS = 1280;
     private static final int DAY_WALK_DISTANCE_RADIUS = 3328;
     private static final int DAY_NIGHT_WALK_DISTANCE_RADIUS = 5120;
+    private static final int MAX_WALKING_DAYS = 12;
+
+    /**
+     * How far the map can be zoomed out and in: 1:64 to 64:1.
+     */
+    public static final int MIN_ZOOM = -6, MAX_ZOOM = 6;
+
+    /**
+     * A zoom percentage as shown to the user: whole numbers, with decimals when zoomed out far, where it is less than
+     * ten percent (1:64 is 1.56%).
+     */
+    public static String formatZoom(double percentage) {
+        return ((percentage >= 10) ? Long.toString(Math.round(percentage)) : new java.text.DecimalFormat("0.##").format(percentage)) + "%";
+    }
     private static final Font NORMAL_FONT = new Font("SansSerif", Font.PLAIN, 10);
+    /**
+     * Whether the map changed while the view was not in a window, so that it must draw everything again when it is.
+     */
+    private boolean changedWhileHidden;
+
     private static final Logger logger = LoggerFactory.getLogger(WorldPainter.class);
     private static final long serialVersionUID = 1L;
 
+    private org.pepsoft.worldpainter.vanilla.VanillaBiomeSource surroundingsSource;
+    private int surroundingsMargin = 300;
+    private volatile org.pepsoft.worldpainter.vanilla.SurroundingsTileProvider surroundings;
     private static final int LAYER_BIOMES     = -3;
     private static final int LAYER_BORDER     = -2;
     private static final int LAYER_BACKGROUND = -1;

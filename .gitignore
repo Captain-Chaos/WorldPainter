@@ -5,3 +5,12 @@ exporttimings.csv
 target
 *.code-workspace
 exports
+# Native packages built by packaging/package.sh
+/dist/
+
+# macOS Finder metadata
+.DS_Store
+
+# Documentation site (built by site/build.mjs)
+/site/node_modules/
+/site/dist/

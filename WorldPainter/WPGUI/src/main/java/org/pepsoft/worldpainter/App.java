@@ -5,8 +5,6 @@
 
 package org.pepsoft.worldpainter;
 
-import com.jidesoft.docking.*;
-import com.jidesoft.swing.JideLabel;
 import org.jetbrains.annotations.NonNls;
 import org.jetbrains.annotations.Nullable;
 import org.pepsoft.minecraft.Direction;
@@ -60,6 +58,21 @@ import org.pepsoft.worldpainter.tools.Eyedropper.PaintType;
 import org.pepsoft.worldpainter.tools.Eyedropper.SelectionListener;
 import org.pepsoft.worldpainter.tools.RespawnPlayerDialog;
 import org.pepsoft.worldpainter.tools.scripts.ScriptRunner;
+import com.formdev.flatlaf.FlatClientProperties;
+import org.pepsoft.util.swing.TiledImageViewer;
+import org.pepsoft.worldpainter.brushes.TerrainStamps;
+import org.pepsoft.worldpainter.vanilla.SeedSearchDialog;
+import org.pepsoft.worldpainter.view3d.Terrain3DPanel;
+import org.pepsoft.worldpainter.vanilla.SurroundingsTileProvider;
+import org.pepsoft.worldpainter.vanilla.VanillaBiomeSource;
+import org.pepsoft.worldpainter.vanilla.VanillaBiomes;
+import org.pepsoft.worldpainter.docking.DockableFrame;
+import org.pepsoft.worldpainter.docking.AreaManager;
+import org.pepsoft.worldpainter.docking.PagePreview;
+import org.pepsoft.worldpainter.docking.Side;
+import org.pepsoft.worldpainter.nodes.NodeGraphDialog;
+import org.pepsoft.worldpainter.procedural.EdgeBlendDialog;
+import org.pepsoft.worldpainter.util.KeyBindings;
 import org.pepsoft.worldpainter.util.*;
 import org.pepsoft.worldpainter.util.BetterAction;
 import org.pepsoft.worldpainter.util.FileFilter;
@@ -91,8 +104,6 @@ import java.util.List;
 import java.util.function.Function;
 import java.util.zip.GZIPInputStream;
 
-import static com.jidesoft.docking.DockContext.DOCK_SIDE_EAST;
-import static com.jidesoft.docking.DockContext.DOCK_SIDE_WEST;
 import static java.awt.Color.BLACK;
 import static java.awt.Color.WHITE;
 import static java.awt.GridBagConstraints.HORIZONTAL;
@@ -116,8 +127,8 @@ import static org.pepsoft.util.swing.MessageUtils.*;
 import static org.pepsoft.util.swing.ProgressDialog.NOT_CANCELABLE;
 import static org.pepsoft.util.swing.ProgressDialog.NO_FOCUS_STEALING;
 import static org.pepsoft.worldpainter.App.TerrainMode.SHOW_TERRAIN;
-import static org.pepsoft.worldpainter.Configuration.LookAndFeel.DARK_METAL;
 import static org.pepsoft.worldpainter.Constants.*;
+import static org.pepsoft.worldpainter.DefaultPlugin.ATTRIBUTE_MC_VERSION;
 import static org.pepsoft.worldpainter.DefaultPlugin.JAVA_MCREGION;
 import static org.pepsoft.worldpainter.Dimension.Anchor.*;
 import static org.pepsoft.worldpainter.Dimension.Role.*;
@@ -143,7 +154,7 @@ import static org.pepsoft.worldpainter.util.BiomeUtils.getBiomeScheme;
 @SuppressWarnings("MagicConstant")
 public final class App extends JFrame implements BrushControl,
         BiomesViewerFrame.SeedListener, BrushOptions.Listener, CustomBiomeListener,
-        DockableHolder, PropertyChangeListener, Dimension.Listener, Tile.Listener, MapDragControl {
+        PropertyChangeListener, Dimension.Listener, Tile.Listener, MapDragControl {
     private App() {
         super((mode == Mode.WORLDPAINTER) ? "WorldPainter" : "MinecraftMapEditor"); // NOI18N
 
@@ -151,7 +162,16 @@ public final class App extends JFrame implements BrushControl,
             throw new IllegalArgumentException("Already instantiated");
         }
 
-        setIconImage(ICON);
+        setIconImages(ICONS);
+
+        fullWindowContent = SystemUtils.isMac() && ThemeUtils.isModernTheme();
+        if (fullWindowContent) {
+            // Let the header double as the title bar, like modern macOS applications
+            getRootPane().putClientProperty("apple.awt.fullWindowContent", true);
+            getRootPane().putClientProperty("apple.awt.transparentTitleBar", true);
+            getRootPane().putClientProperty("apple.awt.windowTitleVisible", false);
+            getRootPane().putClientProperty(FlatClientProperties.MACOS_WINDOW_BUTTONS_SPACING, FlatClientProperties.MACOS_WINDOW_BUTTONS_SPACING_MEDIUM);
+        }
 
         colourSchemes = new ColourScheme[] {
             DynmapColourScheme.loadDynMapColourScheme("default", 0),
@@ -166,7 +186,7 @@ public final class App extends JFrame implements BrushControl,
         };
         defaultColourScheme = colourSchemes[0];
         Configuration config = Configuration.getInstance();
-        darkMode = (! "true".equalsIgnoreCase(System.getProperty("org.pepsoft.worldpainter.safeMode"))) && (config.getLookAndFeel() == DARK_METAL);
+        darkMode = (! "true".equalsIgnoreCase(System.getProperty("org.pepsoft.worldpainter.safeMode"))) && ThemeUtils.isDarkTheme();
         final String customColourSchemeLocation = System.getProperty("org.pepsoft.worldpainter.colourSchemeFile");
         if (customColourSchemeLocation != null) {
             throw new UnsupportedOperationException("The org.pepsoft.worldpainter.colourSchemeFile advanced setting is no longer supported (colour schemes are once again available from the View menu)");
@@ -190,6 +210,7 @@ public final class App extends JFrame implements BrushControl,
 
         MainFrame.setMainFrame(this);
         initComponents();
+        registerKeyBindings();
 
         getRootPane().putClientProperty(KEY_HELP_KEY, "Main");
 
@@ -256,6 +277,11 @@ public final class App extends JFrame implements BrushControl,
                     config.setMaximised(getExtendedState() == Frame.MAXIMIZED_BOTH);
                 }
                 exit();
+            }
+
+            @Override
+            public void windowActivated(WindowEvent e) {
+                bringModalDialogsToFront();
             }
         };
         addWindowListener(windowAdapter);
@@ -461,13 +487,6 @@ public final class App extends JFrame implements BrushControl,
                 currentUndoManager = null;
             }
 
-            Map<String, byte[]> layoutData = config.getJideLayoutData();
-            if (layoutData == null) {
-                layoutData = new HashMap<>();
-            }
-            layoutData.put(this.dimension.getId().toString(), dockingManager.getLayoutRawData());
-            config.setJideLayoutData(layoutData);
-
             // Remove the existing custom object layers and save the list of custom layers to the dimension to preserve
             // layers which aren't currently in use
             saveCustomLayers();
@@ -495,7 +514,7 @@ public final class App extends JFrame implements BrushControl,
                             visibleLayersChanged = true;
                         }
                     }
-                    dockingManager.removeFrame(palette.getDockableFrame().getKey());
+                    areaManager.removePage(palette.getDockableFrame().getKey());
                 }
                 if (visibleLayersChanged) {
                     updateLayerVisibility();
@@ -510,6 +529,8 @@ public final class App extends JFrame implements BrushControl,
                 }
             }
             layersWithNoButton.clear();
+            generatedLayers.clear();
+            undoneLayers.clear();
 
             saveCustomBiomes();
 
@@ -537,6 +558,10 @@ public final class App extends JFrame implements BrushControl,
             }
 
             view.setDimension(dimension, false);
+            // The brush settings stay, and now apply to this dimension
+            if (filter instanceof DefaultFilter) {
+                ((DefaultFilter) filter).setDimension(dimension);
+            }
             outsideDimensionLabel = "Minecraft Generated";
             if (anchor.equals(NORMAL_DETAIL)) {
                 backgroundDimension = world.getDimension(new Anchor(DIM_NORMAL, MASTER, false, 0));
@@ -672,15 +697,13 @@ public final class App extends JFrame implements BrushControl,
             updateZoomLabel();
             updateRadiusLabel();
 
-            final Map<String, byte[]> layoutData = config.getJideLayoutData();
-            final String key = dimension.getId().toString();
-            if ((layoutData != null) && layoutData.containsKey(key)) {
-                dockingManager.loadLayoutFrom(new ByteArrayInputStream(layoutData.get(key)));
-                // This works around a bug in JIDE that otherwise causes painting to be shifted if this resulted in
-                // resized docks:
-                view.componentResized(new ComponentEvent(view, COMPONENT_RESIZED));
+            updateSurroundingsPanel();
+            if (areaManager.isPageShown(PAGE_3D)) {
+                terrain3DPanel.setDimension(dimension, selectedColourScheme);
             }
-
+            for (Terrain3DPanel copy: terrain3DCopies.values()) {
+                copy.setDimension(dimension, selectedColourScheme);
+            }
             if (! refreshTerrainMode()) {
                 view.refreshTiles();
             }
@@ -765,7 +788,9 @@ public final class App extends JFrame implements BrushControl,
             } else {
                 setTextIfDifferent(materialLabel, outsideDimensionLabel);
             }
-            setTextIfDifferent(biomeLabel, " ");
+            final SurroundingsTileProvider surroundings = view.getSurroundings();
+            final int vanillaBiome = (surroundings != null) ? surroundings.getBiomeAt(x, y) : -1;
+            setTextIfDifferent(biomeLabel, (vanillaBiome != -1) ? ("Minecraft will generate: " + VanillaBiomes.getDisplayName(vanillaBiome)) : " ");
             return;
         }
         if (tile.getBitLayerValue(NotPresent.INSTANCE, xInTile, yInTile) || tile.getBitLayerValue(NotPresentBlock.INSTANCE, xInTile, yInTile)) {
@@ -863,7 +888,7 @@ public final class App extends JFrame implements BrushControl,
     }
 
     public float getToolLevel() {
-        return toolLevel;
+        return level;
     }
 
     public int getZoom() {
@@ -1114,7 +1139,7 @@ public final class App extends JFrame implements BrushControl,
                     while (parent != null) {
                         if (parent instanceof DockableFrame) {
                             if (! parent.isShowing()) {
-                                dockingManager.showFrame(((DockableFrame) parent).getKey());
+                                areaManager.showPage(((DockableFrame) parent).getKey());
                             }
                             break;
                         }
@@ -1132,7 +1157,7 @@ public final class App extends JFrame implements BrushControl,
             if (paintId.startsWith("Layer/Biome/")) {
                 biomesPanel.selectBiome(Integer.parseInt(paintId.substring(12)));
                 if (! biomesPanelFrame.isShowing()) {
-                    dockingManager.showFrame("biomes");
+                    areaManager.showPage("biomes");
                 }
                 return;
             }
@@ -1419,7 +1444,7 @@ public final class App extends JFrame implements BrushControl,
 
     @Override
     public int getRotation() {
-        return (activeOperation instanceof PaintOperation) ? brushRotation : toolBrushRotation;
+        return brushRotation;
     }
 
     @Override
@@ -1428,11 +1453,7 @@ public final class App extends JFrame implements BrushControl,
             rotation = mod(rotation + 180, 360) - 180;
         }
         brushRotationSlider.setValue(rotation);
-        if (activeOperation instanceof PaintOperation) {
-            brushRotation = rotation;
-        } else {
-            toolBrushRotation = rotation;
-        }
+        brushRotation = rotation;
         updateBrushRotation();
     }
 
@@ -1600,11 +1621,7 @@ public final class App extends JFrame implements BrushControl,
         if (programmaticChange) {
             return;
         }
-        if (activeOperation instanceof PaintOperation) {
-            this.filter = filter;
-        } else {
-            toolFilter = filter;
-        }
+        this.filter = filter;
         if (activeOperation instanceof FilteredOperation) {
             ((FilteredOperation) activeOperation).setFilter(filter);
         }
@@ -1643,6 +1660,31 @@ public final class App extends JFrame implements BrushControl,
             });
             popupMenu.add(menuItem);
         }
+
+        // Ready made mixes of blocks
+        final JMenu groupsMenu = new JMenu("Add a material mix");
+        for (MaterialGroup group: MaterialGroup.values()) {
+            final MixedMaterial groupMaterial = group.newMaterial();
+            final JMenuItem groupItem = new JMenuItem(group.toString(), new ImageIcon(groupMaterial.getIcon(selectedColourScheme)));
+            groupItem.addActionListener(e -> {
+                final MixedMaterial registered = MixedMaterialManager.getInstance().register(groupMaterial);
+                if (button != null) {
+                    Terrain.setCustomMaterial(customMaterialIndex, registered);
+                    button.setIcon(new ImageIcon(registered.getIcon(selectedColourScheme)));
+                    button.setToolTipText(MessageFormat.format(strings.getString("customMaterial.0.right.click.to.change"), registered));
+                    view.refreshTiles();
+                } else {
+                    final int index = findNextCustomTerrainIndex();
+                    if (index < 0) {
+                        DesktopUtils.beep();
+                        return;
+                    }
+                    addButtonForNewCustomTerrain(index, registered, true);
+                }
+            });
+            groupsMenu.add(groupItem);
+        }
+        popupMenu.add(groupsMenu);
 
         MixedMaterial[] customMaterials = MixedMaterialManager.getInstance().getMaterials();
         if (customMaterials.length > 0) {
@@ -1726,6 +1768,22 @@ public final class App extends JFrame implements BrushControl,
                 popupMenu.add(menuItem);
             }
 
+            // Moving it among the others (they can also be dragged onto each other)
+            popupMenu.addSeparator();
+            final int position = indexInPanel(button), count = customTerrainPanel.getComponentCount() - 1;
+            final JMenuItem moveFirst = new JMenuItem("Move to the start"), moveLeft = new JMenuItem("Move left"), moveRight = new JMenuItem("Move right"), moveLast = new JMenuItem("Move to the end");
+            moveFirst.addActionListener(e -> moveCustomTerrainButton(button, 0));
+            moveLeft.addActionListener(e -> moveCustomTerrainButton(button, position - 1));
+            moveRight.addActionListener(e -> moveCustomTerrainButton(button, position + 1));
+            moveLast.addActionListener(e -> moveCustomTerrainButton(button, count - 1));
+            moveFirst.setEnabled(position > 0);
+            moveLeft.setEnabled(position > 0);
+            moveRight.setEnabled(position < count - 1);
+            moveLast.setEnabled(position < count - 1);
+            popupMenu.add(moveFirst);
+            popupMenu.add(moveLeft);
+            popupMenu.add(moveRight);
+            popupMenu.add(moveLast);
             popupMenu.show(button, button.getWidth(), 0);
         } else {
             Component invoker = (Component) event.getSource();
@@ -1839,17 +1897,18 @@ public final class App extends JFrame implements BrushControl,
         }
     }
     
-    // DockableHolder
-
-    @Override
-    public DockingManager getDockingManager() {
-        return dockingManager;
+    public AreaManager getAreaManager() {
+        return areaManager;
     }
 
     // JFrame
 
     @Override
     public void setTitle(String title) {
+        if (headerTitleLabel != null) {
+            // Show "world · dimension" in the header, without the application name
+            headerTitleLabel.setText(((title != null) && title.startsWith("WorldPainter - ")) ? title.substring(15).replace(" - ", " \u00b7 ") : title);
+        }
         StringBuilder sb = new StringBuilder();
         sb.append(title);
         if (Version.isSnapshot()) {
@@ -1904,13 +1963,15 @@ public final class App extends JFrame implements BrushControl,
         Terrain.setCustomMaterial(index, customMaterial);
 
         if (customTerrainPanel == null) {
-            dockingManager.addFrame(new DockableFrameBuilder(createCustomTerrainPanel(), "Custom Terrain", DOCK_SIDE_WEST, 3).withId("customTerrain").scrollable().build());
+            areaManager.addPage(new DockableFrameBuilder(createCustomTerrainPanel(), "Custom Terrain", GROUP_PAINT).withId("customTerrain")
+                    .withDescription("The mixed and custom materials you made, to paint with like the other terrain.").scrollable().build());
         }
 
         JToggleButton newButton = createTerrainButton(Terrain.getCustomTerrain(index));
         customMaterialButtons[index] = newButton;
         newButton.setToolTipText(MessageFormat.format(strings.getString("customMaterial.0.right.click.to.change"), customMaterial));
         addMaterialSelectionTo(newButton, index);
+        installCustomTerrainDrag(newButton);
         customTerrainPanel.add(newButton, customTerrainPanel.getComponentCount() - 1);
         customTerrainPanel.validate();
         if (Terrain.getConfiguredCustomMaterialCount() == CUSTOM_TERRAIN_COUNT) {
@@ -1924,13 +1985,28 @@ public final class App extends JFrame implements BrushControl,
                 paintChanged();
             };
             paintUpdater.updatePaint();
-            dockingManager.activateFrame("customTerrain");
+            areaManager.activatePage("customTerrain");
         }
     }
 
     boolean performUndo() {
-        if ((currentUndoManager != null) && currentUndoManager.undo()) {
+        if (currentUndoManager == null) {
+            return false;
+        }
+        final Set<CustomLayer> generatedLayersBefore = getGeneratedLayersOnMap();
+        final int addedTilesBefore = AddedTiles.getCount(dimension);
+        if (currentUndoManager.undo()) {
             currentUndoManager.armSavePoint();
+            // Tiles which the undone operation added go away again
+            AddedTiles.undone(dimension, addedTilesBefore);
+            // Layers which a tool created and which this undo took off the map go out of the layer panels too
+            if (! generatedLayersBefore.isEmpty()) {
+                generatedLayersBefore.removeAll(getGeneratedLayersOnMap());
+                for (CustomLayer layer: generatedLayersBefore) {
+                    generatedLayers.remove(layer);
+                    undoneLayers.put(layer, customLayerController.withdrawLayer(layer));
+                }
+            }
             return true;
         } else {
             return false;
@@ -1938,12 +2014,39 @@ public final class App extends JFrame implements BrushControl,
     }
 
     boolean performRedo() {
+        final int addedTilesBefore = AddedTiles.getCount(dimension);
         if ((currentUndoManager != null) && currentUndoManager.redo()) {
+            AddedTiles.redone(dimension, addedTilesBefore);
             currentUndoManager.armSavePoint();
+            // Bring back the layers which a tool created if this redo put them back on the map
+            if (! undoneLayers.isEmpty()) {
+                final Set<Layer> layersOnMap = dimension.getAllLayers(false);
+                for (Iterator<Map.Entry<CustomLayer, Dimension>> i = undoneLayers.entrySet().iterator(); i.hasNext(); ) {
+                    final Map.Entry<CustomLayer, Dimension> entry = i.next();
+                    if (layersOnMap.contains(entry.getKey())) {
+                        customLayerController.reinstateLayer(entry.getKey(), entry.getValue());
+                        generatedLayers.add(entry.getKey());
+                        i.remove();
+                    }
+                }
+            }
             return true;
         } else {
             return false;
         }
+    }
+
+    /**
+     * The layers created by tools which are on the map of the current dimension.
+     */
+    private Set<CustomLayer> getGeneratedLayersOnMap() {
+        final Set<CustomLayer> layers = new HashSet<>(generatedLayers);
+        if ((! layers.isEmpty()) && (dimension != null)) {
+            layers.retainAll(dimension.getAllLayers(false));
+        } else {
+            layers.clear();
+        }
+        return layers;
     }
 
     /**
@@ -1966,10 +2069,25 @@ public final class App extends JFrame implements BrushControl,
     private void loadCustomBrushes() {
         customBrushes = new TreeMap<>();
         if (! Configuration.getInstance().isSafeMode()) {
-            final File brushesDir = new File(Configuration.getConfigDir(), "brushes");
+            final File brushesDir = BrushFolders.getBrushesDir();
+            final Configuration config = Configuration.getInstance();
+            if ((! brushesDir.exists()) && BrushFolders.getOriginalBrushesDir().isDirectory() && (! config.isMessageDisplayed(BRUSHES_IMPORTED_KEY))) {
+                // This version keeps its settings apart from those of the original WorldPainter: bring its custom
+                // brushes along, once
+                try {
+                    final int count = BrushFolders.copyOriginalBrushes();
+                    if (count > 0) {
+                        StartupMessages.addMessage("Your " + count + " custom brushes from WorldPainter were copied here.\n" +
+                                "You can add more, and arrange them in groups,\n" +
+                                "with the menu of the Brushes panel.");
+                    }
+                } catch (IOException e) {
+                    logger.error("I/O error while copying the custom brushes of WorldPainter", e);
+                }
+                config.setMessageDisplayed(BRUSHES_IMPORTED_KEY);
+            }
             if (brushesDir.isDirectory()) {
                 loadCustomBrushes(CUSTOM_BRUSHES_DEFAULT_TITLE, brushesDir);
-                final Configuration config = Configuration.getInstance();
                 if ((customBrushes.size() == 1)
                         && customBrushes.containsKey(CUSTOM_BRUSHES_DEFAULT_TITLE)
                         && (customBrushes.get(CUSTOM_BRUSHES_DEFAULT_TITLE).brushes.size() >= 25)
@@ -2004,11 +2122,13 @@ public final class App extends JFrame implements BrushControl,
 
             private final String[] extensions = ImageIO.getReaderFileSuffixes();
         });
-        if ((files == null) || (files.length == 0)) {
+        if (files == null) {
             // No idea how files could be null since this is only invoked from loadCustomBrushes(), which checks that
             // the path is an existing directory, but it has been observed in the wild
             return;
         }
+        // In the order of their names, so that they keep their places
+        Arrays.sort(files, Comparator.comparing(file -> file.getName().toLowerCase()));
         final List<Brush> brushes = new ArrayList<>();
         BufferedImage icon = null;
         for (File file: files) {
@@ -2032,11 +2152,360 @@ public final class App extends JFrame implements BrushControl,
                 logger.warn("Skipping file " + file + "; it is neither a file nor a directory");
             }
         }
-        if (! brushes.isEmpty()) {
-            customBrushes.put(category, new BrushGroup(category, icon, brushes));
+        if ((! brushes.isEmpty()) || (! category.equals(CUSTOM_BRUSHES_DEFAULT_TITLE))) {
+            // A group of its own (a folder) is shown even while it is empty, so that brushes can be added to it
+            customBrushes.put(category, new BrushGroup(category, icon, brushes, brushesDir));
         }
     }
     
+    /**
+     * Add a page for each group of custom brushes.
+     */
+    private void addCustomBrushPages() {
+        for (Map.Entry<String, BrushGroup> entry: customBrushes.entrySet()) {
+            final boolean defaultGroup = entry.getKey().equals(CUSTOM_BRUSHES_DEFAULT_TITLE);
+            final String key = defaultGroup ? "customBrushesDefault" : ("customBrushes." + entry.getKey());
+            final DockableFrame page = new DockableFrameBuilder(createCustomBrushPanel(entry.getKey(), entry.getValue()), defaultGroup ? "Custom Brushes" : entry.getKey(), GROUP_BRUSHES).withId(key).scrollable()
+                    .withSummary(defaultGroup ? "The brushes you made from your own images." : ("Brushes you made from your own images, in the “" + entry.getKey() + "” group.")).build();
+            page.putClientProperty(KEY_BRUSH_GROUP, entry.getKey());
+            page.putClientProperty(DockableFrame.KEY_ACTIONS, brushGroupActions(entry.getValue()));
+            areaManager.addPage(page);
+            customBrushPageKeys.add(key);
+        }
+    }
+
+    /**
+     * Load the custom brushes again after their folder changed, and put them back in their pages, keeping the brush
+     * which was picked (where it went if it was moved).
+     *
+     * @param moved The brushes which were moved or renamed: their old and new files.
+     */
+    private void reloadCustomBrushes(Map<File, File> moved) {
+        final File brushFile = imageFileOf(brush), toolBrushFile = imageFileOf(toolBrush);
+        for (String key: customBrushPageKeys) {
+            areaManager.removePage(key);
+        }
+        customBrushPageKeys.clear();
+        for (BrushGroup group: customBrushes.values()) {
+            for (Brush oldBrush: group.brushes) {
+                final JToggleButton button = brushButtons.remove(oldBrush);
+                if (button != null) {
+                    brushButtonGroup.remove(button);
+                }
+            }
+        }
+        loadCustomBrushes();
+        addCustomBrushPages();
+        // Pick the same brushes again, in their new places
+        final Brush newBrush = (brushFile != null) ? findCustomBrush(moved.getOrDefault(brushFile, brushFile), SymmetricBrush.PLATEAU_CIRCLE) : brush;
+        final Brush newToolBrush = (toolBrushFile != null) ? findCustomBrush(moved.getOrDefault(toolBrushFile, toolBrushFile), SymmetricBrush.COSINE_CIRCLE) : toolBrush;
+        if ((newBrush != brush) || (newToolBrush != toolBrush)) {
+            brush = newBrush;
+            toolBrush = newToolBrush;
+            final Brush active = (activeOperation instanceof PaintOperation) ? brush : toolBrush;
+            if (activeOperation instanceof BrushOperation) {
+                ((BrushOperation) activeOperation).setBrush((brushRotation == 0) ? active : RotatedBrush.rotate(active, brushRotation));
+            }
+            if (brushButtons.containsKey(active)) {
+                programmaticChange = true;
+                try {
+                    selectBrushButton(active);
+                } finally {
+                    programmaticChange = false;
+                }
+            }
+            view.setBrushShape(active.getBrushShape());
+        }
+    }
+
+    private static File imageFileOf(Brush brush) {
+        return (brush instanceof BitmapBrush) ? ((BitmapBrush) brush).getImageFile() : null;
+    }
+
+    private Brush findCustomBrush(File file, Brush fallback) {
+        for (BrushGroup group: customBrushes.values()) {
+            for (Brush candidate: group.brushes) {
+                if (file.equals(imageFileOf(candidate))) {
+                    return candidate;
+                }
+            }
+        }
+        return fallback;
+    }
+
+    /**
+     * The commands for the brushes in the menu of the area which shows a group of brushes, or the built-in brushes if
+     * {@code group} is {@code null}.
+     */
+    private List<Action> brushGroupActions(BrushGroup group) {
+        final List<Action> actions = new ArrayList<>();
+        final String target = (group != null) ? group.name : CUSTOM_BRUSHES_DEFAULT_TITLE;
+        actions.add(simpleAction((group != null) ? ("Add brushes to “" + displayName(group) + "”…") : "Add brushes…", "plus", () -> addBrushes(target)));
+        actions.add(simpleAction("New brush group…", "folder-plus", this::newBrushGroup));
+        if ((group != null) && (! group.name.equals(CUSTOM_BRUSHES_DEFAULT_TITLE))) {
+            actions.add(simpleAction("Rename group…", "pencil", () -> renameBrushGroup(group)));
+            final Action delete = simpleAction("Delete group…", "trash-2", () -> deleteBrushGroup(group));
+            delete.setEnabled(BrushFolders.canTrash());
+            actions.add(delete);
+        }
+        actions.add(simpleAction("Open the brushes folder", "folder-open", this::openBrushesFolder));
+        if (BrushFolders.getOriginalBrushesDir().isDirectory()) {
+            actions.add(simpleAction("Copy brushes from WorldPainter", "copy", this::copyOriginalBrushes));
+        }
+        return actions;
+    }
+
+    private static Action simpleAction(String name, String icon, Runnable runnable) {
+        final Action action = new AbstractAction(name, Icons.exists(icon) ? Icons.get(icon, 16) : null) {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                runnable.run();
+            }
+        };
+        return action;
+    }
+
+    private static String displayName(BrushGroup group) {
+        return group.name.equals(CUSTOM_BRUSHES_DEFAULT_TITLE) ? "Custom Brushes" : group.name;
+    }
+
+    private File groupDir(String groupName) {
+        final BrushGroup group = customBrushes.get(groupName);
+        return (group != null) ? group.dir : (groupName.equals(CUSTOM_BRUSHES_DEFAULT_TITLE) ? BrushFolders.getBrushesDir() : new File(BrushFolders.getBrushesDir(), groupName));
+    }
+
+    /**
+     * Copy images chosen by the user into a group of brushes.
+     */
+    private void addBrushes(String groupName) {
+        final FileDialog dialog = new FileDialog(this, "Add Brushes", FileDialog.LOAD);
+        dialog.setMultipleMode(true);
+        dialog.setFilenameFilter((dir, name) -> BrushFolders.isImage(new File(dir, name)));
+        dialog.setVisible(true);
+        final File[] files = dialog.getFiles();
+        if ((files == null) || (files.length == 0)) {
+            return;
+        }
+        int count = 0;
+        try {
+            for (File file: files) {
+                if (file.isFile() && BrushFolders.isImage(file)) {
+                    BrushFolders.copyInto(file, groupDir(groupName));
+                    count++;
+                }
+            }
+        } catch (IOException e) {
+            showMessageDialog(this, "The brushes could not be added:\n" + e.getMessage(), "Add Brushes", ERROR_MESSAGE);
+        }
+        if (count > 0) {
+            reloadCustomBrushes(Collections.emptyMap());
+        }
+    }
+
+    private void newBrushGroup() {
+        final String name = JOptionPane.showInputDialog(this, "Name of the new group of brushes:", "New Brush Group", QUESTION_MESSAGE);
+        if (name == null) {
+            return;
+        }
+        try {
+            BrushFolders.createGroup(name);
+            reloadCustomBrushes(Collections.emptyMap());
+        } catch (IOException e) {
+            showMessageDialog(this, e.getMessage(), "New Brush Group", ERROR_MESSAGE);
+        }
+    }
+
+    private void renameBrushGroup(BrushGroup group) {
+        final String name = (String) JOptionPane.showInputDialog(this, "New name of the group:", "Rename Brush Group", QUESTION_MESSAGE, null, null, group.name);
+        if ((name == null) || name.trim().equals(group.name)) {
+            return;
+        }
+        try {
+            final File newDir = BrushFolders.renameGroup(group.dir, name);
+            final Map<File, File> moved = new HashMap<>();
+            for (Brush groupBrush: group.brushes) {
+                final File file = imageFileOf(groupBrush);
+                if (file != null) {
+                    moved.put(file, new File(newDir, file.getName()));
+                }
+            }
+            reloadCustomBrushes(moved);
+        } catch (IOException e) {
+            showMessageDialog(this, "The group could not be renamed:\n" + e.getMessage(), "Rename Brush Group", ERROR_MESSAGE);
+        }
+    }
+
+    private void deleteBrushGroup(BrushGroup group) {
+        if (showConfirmDialog(this, "Move the group “" + group.name + "” and its " + group.brushes.size() + " brushes to the Trash?\nYou can put them back from the Trash.", "Delete Brush Group", OK_CANCEL_OPTION, WARNING_MESSAGE) != OK_OPTION) {
+            return;
+        }
+        try {
+            BrushFolders.trash(group.dir);
+            reloadCustomBrushes(Collections.emptyMap());
+        } catch (IOException e) {
+            showMessageDialog(this, e.getMessage(), "Delete Brush Group", ERROR_MESSAGE);
+        }
+    }
+
+    /**
+     * Move a custom brush to another group.
+     */
+    private void moveBrush(File file, String groupName) {
+        try {
+            final File newFile = BrushFolders.moveInto(file, groupDir(groupName));
+            reloadCustomBrushes(Collections.singletonMap(file, newFile));
+        } catch (IOException e) {
+            showMessageDialog(this, "The brush could not be moved:\n" + e.getMessage(), "Move Brush", ERROR_MESSAGE);
+        }
+    }
+
+    private void removeBrush(File file) {
+        if (showConfirmDialog(this, "Move the brush “" + file.getName() + "” to the Trash?\nYou can put it back from the Trash.", "Remove Brush", OK_CANCEL_OPTION, WARNING_MESSAGE) != OK_OPTION) {
+            return;
+        }
+        try {
+            BrushFolders.trash(file);
+            reloadCustomBrushes(Collections.emptyMap());
+        } catch (IOException e) {
+            showMessageDialog(this, e.getMessage(), "Remove Brush", ERROR_MESSAGE);
+        }
+    }
+
+    private void openBrushesFolder() {
+        final File dir = BrushFolders.getBrushesDir();
+        dir.mkdirs();
+        DesktopUtils.open(dir);
+    }
+
+    private void copyOriginalBrushes() {
+        try {
+            final int count = BrushFolders.copyOriginalBrushes();
+            if (count > 0) {
+                reloadCustomBrushes(Collections.emptyMap());
+            }
+            showMessageDialog(this, (count > 0) ? (count + " brushes were copied from WorldPainter.") : "All the brushes of WorldPainter are already here.", "Copy Brushes from WorldPainter", INFORMATION_MESSAGE);
+        } catch (IOException e) {
+            showMessageDialog(this, "The brushes could not be copied:\n" + e.getMessage(), "Copy Brushes from WorldPainter", ERROR_MESSAGE);
+        }
+    }
+
+    /**
+     * The menu of a custom brush: move it to another group, or remove it.
+     */
+    private JPopupMenu createCustomBrushMenu(File file) {
+        final JPopupMenu menu = new JPopupMenu();
+        final JMenu moveMenu = new JMenu("Move to");
+        moveMenu.setIcon(Icons.get("folder-input", 16));
+        final File currentDir = file.getParentFile();
+        if (! currentDir.equals(BrushFolders.getBrushesDir())) {
+            final JMenuItem item = new JMenuItem("Custom Brushes");
+            item.addActionListener(e -> moveBrush(file, CUSTOM_BRUSHES_DEFAULT_TITLE));
+            moveMenu.add(item);
+        }
+        for (BrushGroup group: customBrushes.values()) {
+            if ((! group.name.equals(CUSTOM_BRUSHES_DEFAULT_TITLE)) && (! group.dir.equals(currentDir))) {
+                final JMenuItem item = new JMenuItem(group.name);
+                item.addActionListener(e -> moveBrush(file, group.name));
+                moveMenu.add(item);
+            }
+        }
+        if (moveMenu.getItemCount() > 0) {
+            moveMenu.addSeparator();
+        }
+        final JMenuItem newGroupItem = new JMenuItem("New group…");
+        newGroupItem.addActionListener(e -> {
+            final String name = JOptionPane.showInputDialog(this, "Name of the new group of brushes:", "New Brush Group", QUESTION_MESSAGE);
+            if (name != null) {
+                try {
+                    final File dir = BrushFolders.createGroup(name);
+                    reloadCustomBrushes(Collections.singletonMap(file, BrushFolders.moveInto(file, dir)));
+                } catch (IOException ex) {
+                    showMessageDialog(this, ex.getMessage(), "New Brush Group", ERROR_MESSAGE);
+                }
+            }
+        });
+        moveMenu.add(newGroupItem);
+        menu.add(moveMenu);
+        final JMenuItem removeItem = new JMenuItem("Remove…", Icons.get("trash-2", 16));
+        removeItem.setEnabled(BrushFolders.canTrash());
+        removeItem.addActionListener(e -> removeBrush(file));
+        menu.add(removeItem);
+        return menu;
+    }
+
+    /**
+     * Let a custom brush be dragged onto another group (its page, its tab or its heading) to move it there.
+     */
+    private void installBrushDrag(JToggleButton button, File file) {
+        final MouseAdapter adapter = new MouseAdapter() {
+            @Override
+            public void mousePressed(MouseEvent e) {
+                if (e.isPopupTrigger()) {
+                    createCustomBrushMenu(file).show(button, e.getX(), e.getY());
+                    return;
+                }
+                pressPoint = SwingUtilities.isLeftMouseButton(e) ? e.getLocationOnScreen() : null;
+                dragging = false;
+            }
+
+            @Override
+            public void mouseDragged(MouseEvent e) {
+                if ((pressPoint != null) && (! dragging) && (pressPoint.distance(e.getLocationOnScreen()) > 8)) {
+                    dragging = true;
+                    button.setCursor(java.awt.dnd.DragSource.DefaultMoveDrop);
+                }
+            }
+
+            @Override
+            public void mouseReleased(MouseEvent e) {
+                if (e.isPopupTrigger()) {
+                    createCustomBrushMenu(file).show(button, e.getX(), e.getY());
+                } else if (dragging) {
+                    button.setCursor(null);
+                    final String target = brushGroupAt(e.getLocationOnScreen());
+                    if ((target != null) && (! groupDir(target).equals(file.getParentFile()))) {
+                        SwingUtilities.invokeLater(() -> moveBrush(file, target));
+                    }
+                }
+                pressPoint = null;
+                dragging = false;
+            }
+
+            private Point pressPoint;
+            private boolean dragging;
+        };
+        button.addMouseListener(adapter);
+        button.addMouseMotionListener(adapter);
+    }
+
+    /**
+     * The group of brushes shown at a point of the screen (on its page, its tab or its heading), if any.
+     */
+    private String brushGroupAt(Point screenPoint) {
+        for (Window window: Window.getWindows()) {
+            if ((! window.isShowing()) || (! window.getBounds().contains(screenPoint)) || (! (window instanceof RootPaneContainer))) {
+                continue;
+            }
+            final JLayeredPane layeredPane = ((RootPaneContainer) window).getLayeredPane();
+            final Point point = new Point(screenPoint);
+            SwingUtilities.convertPointFromScreen(point, layeredPane);
+            for (Component component = SwingUtilities.getDeepestComponentAt(layeredPane, point.x, point.y); component != null; component = component.getParent()) {
+                if (component instanceof JComponent) {
+                    final Object group = ((JComponent) component).getClientProperty(KEY_BRUSH_GROUP);
+                    if (group instanceof String) {
+                        return (String) group;
+                    }
+                    final Object page = ((JComponent) component).getClientProperty(DockableFrame.KEY_PAGE);
+                    if (page instanceof DockableFrame) {
+                        final Object pageGroup = ((DockableFrame) page).getClientProperty(KEY_BRUSH_GROUP);
+                        return (pageGroup instanceof String) ? (String) pageGroup : null;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     private void maybePing() {
         Configuration config = Configuration.getInstance();
         if (config.getPingAllowed() == null) {
@@ -2309,6 +2778,7 @@ public final class App extends JFrame implements BrushControl,
             }
 
             final Configuration config = Configuration.getInstance();
+            final Set<Layer> hiddenLayers = new HashSet<>(view.getHiddenLayers());
             ProgressDialog.executeTask(this, new ProgressTask<java.lang.Void>() {
                 @Override
                 public String getName() {
@@ -2324,6 +2794,7 @@ public final class App extends JFrame implements BrushControl,
                         // Save the world to a temporary file first, to ensure that there is enough space
                         world.addHistoryEntry(HistoryEntry.WORLD_SAVED, normalisedFile);
                         final WorldIO worldIO = new WorldIO(world);
+                        worldIO.setThumbnail(createThumbnail(hiddenLayers));
                         worldIO.save(new FileOutputStream(tempFile));
 
                         // If that succeeded, move the existing file out of the way by rotating (if enabled) or deleting
@@ -2355,13 +2826,6 @@ public final class App extends JFrame implements BrushControl,
                         if (! tempFile.renameTo(normalisedFile)) {
                             throw new IOException("Could not move " + tempFile.getName() + " to " + normalisedFile.getName() + "; world is saved as " + tempFile.getName());
                         }
-
-                        Map<String, byte[]> layoutData = config.getJideLayoutData();
-                        if (layoutData == null) {
-                            layoutData = new HashMap<>();
-                        }
-                        layoutData.put(dimension.getId().toString(), dockingManager.getLayoutRawData());
-                        config.setJideLayoutData(layoutData);
 
                         return null;
                     } catch (IOException e) {
@@ -2642,11 +3106,47 @@ public final class App extends JFrame implements BrushControl,
         }
     }
 
+    /**
+     * Show the land in the card of a 3D view in the editor type menu, or a picture which comes with WorldPainter as
+     * long as it has not been opened yet.
+     */
+    private static void preview3D(DockableFrame page, Terrain3DPanel panel) {
+        page.putClientProperty(PagePreview.KEY_AREA, panel.getPictureArea());
+        page.putClientProperty(PagePreview.KEY_READY, (java.util.function.BooleanSupplier) panel::isReady);
+        page.putClientProperty(PagePreview.KEY_FALLBACK, "view3d");
+    }
+
+    /**
+     * What the mouse wheel does on the map other than zooming (changing the size or the rotation of the brush), for
+     * the other views of the map.
+     */
+    void mapWheelMoved(MouseWheelEvent e) {
+        viewListener.mouseWheelMoved(e);
+    }
+
+    /**
+     * Let the current tool work in a view of the map: the map itself, or another view of it in an area of its own.
+     */
+    void useMapView(WorldPainterView target) {
+        if (target == ((operationsView != null) ? operationsView : view)) {
+            return;
+        }
+        operationsView = target;
+        if (activeOperation != null) {
+            try {
+                activeOperation.setActive(false);
+                activeOperation.setView(target);
+                activeOperation.setActive(true);
+            } catch (PropertyVetoException e) {
+                logger.warn("Could not move tool " + activeOperation + " to another view of the map", e);
+            }
+        }
+    }
+
     private void updateZoomLabel() {
         double factor = Math.pow(2.0, view.getZoom());
         final float scale = (dimension != null) ? dimension.getScale() : 1.0f;
-        int zoomPercentage = (int) (100 * factor / scale);
-        zoomLabel.setText(MessageFormat.format(strings.getString("zoom.0"), zoomPercentage));
+        zoomLabel.setText(WorldPainter.formatZoom(100 * factor / scale));
         glassPane.setScale((float) factor / scale);
     }
 
@@ -2681,6 +3181,7 @@ public final class App extends JFrame implements BrushControl,
         }
         view.setRadius(radius);
         view.setBrushShape(brush.getBrushShape());
+        applyCanvasStyle();
 
         glassPane = new GlassPane();
         final BufferedImage cursorImage = IconUtils.loadUnscaledImage("org/pepsoft/worldpainter/cursor.png");
@@ -2700,68 +3201,151 @@ public final class App extends JFrame implements BrushControl,
         glassPane.setVisible(true);
         TiledImageViewerContainer viewContainer = new TiledImageViewerContainer(privateRootPane);
 
-        // Set up docking framework
-        JPanel contentContainer = new JPanel(new BorderLayout());
-        getContentPane().add(contentContainer, BorderLayout.CENTER);
-        dockingManager = new DefaultDockingManager(this, contentContainer);
-        if (SystemUtils.isLinux()) {
-            // On Linux, at least in the GTK look and feel, the default
-            // (whatever it is) doesn't work; nothing is displayed
-            dockingManager.setOutlineMode(DockingManager.MIX_OUTLINE_MODE);
-        }
-        dockingManager.setGroupAllowedOnSidePane(false);
-        dockingManager.setTabbedPaneCustomizer(tabbedPane -> tabbedPane.setTabPlacement(JTabbedPane.LEFT));
-        // Stop JIDE from swallowing the Esc key
-        dockingManager.getMainContainer().unregisterKeyboardAction(getKeyStroke(VK_ESCAPE, 0));
-        Workspace workspace = dockingManager.getWorkspace();
-        workspace.setLayout(new BorderLayout());
-        workspace.add(viewContainer, BorderLayout.CENTER);
+        // The gradient of the Glass theme shows behind the panels, the tool bar and the status bar
+        setContentPane(new org.pepsoft.worldpainter.design.Glass.Backdrop(new BorderLayout()));
+
+        // The areas of the window, which can be split, joined, resized, swapped and detached as in Blender, with a
+        // choice of what each one shows, and workspaces with different arrangements
+        areaManager = new AreaManager(this);
+        getContentPane().add(areaManager.getScreen(), BorderLayout.CENTER);
+        areaManager.setCategories(CATEGORY_VIEW, CATEGORY_TOOLS, CATEGORY_PAINT, CATEGORY_WORLD);
+        areaManager.defineGroup(GROUP_MAP, "Map", "map", CATEGORY_VIEW);
+        areaManager.defineGroup(GROUP_3D, "3D View", "box", CATEGORY_VIEW);
+        areaManager.defineGroup(GROUP_COMPOSITION, "Composition", "pickaxe", CATEGORY_VIEW);
+        areaManager.defineGroup(GROUP_TOOLS, "Tools", "pencil-ruler", CATEGORY_TOOLS);
+        areaManager.defineGroup(GROUP_TOOL_SETTINGS, "Tool Settings", "sliders-horizontal", CATEGORY_TOOLS);
+        areaManager.defineGroup(GROUP_BRUSHES, "Brushes", "brush", CATEGORY_TOOLS);
+        areaManager.defineGroup(GROUP_PROPERTIES, "Properties", "settings-2", CATEGORY_TOOLS);
+        areaManager.defineGroup(GROUP_PAINT, "Paint", "palette", CATEGORY_PAINT);
+
+        // The map and the 3D view
+        final DockableFrame mapPage = new DockableFrame(PAGE_MAP);
+        mapPage.setTitle("Map");
+        mapPage.setFrameIcon(Icons.get("map", 16));
+        mapPage.setGroup(GROUP_MAP);
+        mapPage.setDescription("Paint and edit the map from above");
+        mapPage.add(org.pepsoft.worldpainter.design.Glass.frame(viewContainer), BorderLayout.CENTER);
+        // What the map shows: the terrain as painted, or the height, slope, biome or relief on its own
+        mapPage.add(new MapModeBar(view), BorderLayout.NORTH);
+        // What is under the mouse, and the zoom, belong to the map, so they are at its foot rather than at the bottom
+        // of the window
+        mapPage.add(createStatusBar(), BorderLayout.SOUTH);
+        mapPage.putClientProperty(PagePreview.KEY_AREA, viewContainer);
+        areaManager.addPage(mapPage);
+        terrain3DPanel = new Terrain3DPanel();
+        // The header of its area detaches it
+        terrain3DPanel.setPopOutAction(null, false);
+        final DockableFrame threeDeePage = new DockableFrame(PAGE_3D);
+        threeDeePage.setTitle("3D View");
+        threeDeePage.setFrameIcon(Icons.get("box", 16));
+        threeDeePage.setGroup(GROUP_3D);
+        threeDeePage.setDescription("See the map in perspective, with height, slope, biome and relief views and details of every block");
+        threeDeePage.add(terrain3DPanel, BorderLayout.CENTER);
+        preview3D(threeDeePage, terrain3DPanel);
+        areaManager.addPage(threeDeePage);
+        // What the land in view is made of, following the 3D view (or the map, or the selection)
+        final org.pepsoft.worldpainter.composition.CompositionPanel compositionPanel = new org.pepsoft.worldpainter.composition.CompositionPanel(
+                () -> dimension, () -> selectedColourScheme,
+                () -> {
+                    if ((dimension == null) || (view.getWidth() == 0)) {
+                        return null;
+                    }
+                    final Point topLeft = view.viewToWorld(0, 0), bottomRight = view.viewToWorld(view.getWidth(), view.getHeight());
+                    return new Rectangle(topLeft.x, topLeft.y, bottomRight.x - topLeft.x, bottomRight.y - topLeft.y);
+                },
+                () -> terrain3DPanel.getLookedAtArea(), () -> terrain3DPanel.getLookedAtColumn(),
+                () -> areaManager.isPageShown(PAGE_3D));
+        areaManager.addPage(new DockableFrameBuilder(compositionPanel, "Composition", GROUP_COMPOSITION).withIcon(Icons.get("pickaxe")).scrollable()
+                .withSummary("What the land in view is made of: its terrain, heights and slopes, water, biomes, what is painted on it and under it (caves, ores), and the rock of a column down to the bottom of the world. It follows the 3D view, the map or the selection.").build());
+        terrain3DPanel.setCompositionAction(() -> areaManager.showPage(PAGE_COMPOSITION));
+        // Build the 3D view when it comes into sight
+        areaManager.addPageVisibilityListener((key, shown) -> {
+            if (PAGE_3D.equals(key) && shown && (dimension != null)) {
+                SwingUtilities.invokeLater(() -> {
+                    if (dimension != null) {
+                        terrain3DPanel.setDimension(dimension, selectedColourScheme);
+                    }
+                });
+            }
+        });
 
         setJMenuBar(createMenuBar());
-        
+
         getContentPane().add(createToolBar(), BorderLayout.NORTH);
 
-        getContentPane().add(createStatusBar(), BorderLayout.SOUTH);
 
         scrollController.install();
 
-        dockingManager.addFrame(new DockableFrameBuilder(createToolPanel(), "Tools", DOCK_SIDE_WEST, 1).build());
-
-        dockingManager.addFrame(new DockableFrameBuilder(createToolSettingsPanel(), "Tool Settings", DOCK_SIDE_WEST, 2).expand().scrollable().build());
-
-        dockingManager.addFrame(new DockableFrameBuilder(createLayerPanel(), "Layers", DOCK_SIDE_WEST, 3).build());
-
-        dockingManager.addFrame(new DockableFrameBuilder(createTerrainPanel(), "Terrain", DOCK_SIDE_WEST, 3).build());
-
-        biomesPanelFrame = new DockableFrameBuilder(createBiomesPanelContainer(), "Biomes", DOCK_SIDE_WEST, 3).scrollable().build();
-        dockingManager.addFrame(biomesPanelFrame);
-
-        dockingManager.addFrame(new DockableFrameBuilder(createAnnotationsPanel(), "Annotations", DOCK_SIDE_WEST, 3).build());
-
-        dockingManager.addFrame(new DockableFrameBuilder(createBrushPanel(), "Brushes", DOCK_SIDE_EAST, 1).build());
-
-        if (customBrushes.containsKey(CUSTOM_BRUSHES_DEFAULT_TITLE)) {
-            dockingManager.addFrame(new DockableFrameBuilder(createCustomBrushPanel(CUSTOM_BRUSHES_DEFAULT_TITLE, customBrushes.get(CUSTOM_BRUSHES_DEFAULT_TITLE)), "Custom Brushes", DOCK_SIDE_EAST, 1).withId("customBrushesDefault").scrollable().build());
-        }
-        for (Map.Entry<String, BrushGroup> entry: customBrushes.entrySet()) {
-            if (entry.getKey().equals(CUSTOM_BRUSHES_DEFAULT_TITLE)) {
-                continue;
+        // Bring the map up to date when the theme is switched
+        UIManager.addPropertyChangeListener(event -> {
+            if ("lookAndFeel".equals(event.getPropertyName())) {
+                SwingUtilities.invokeLater(this::themeChanged);
             }
-            dockingManager.addFrame(new DockableFrameBuilder(createCustomBrushPanel(entry.getKey(), entry.getValue()), entry.getKey(), DOCK_SIDE_EAST, 1).withId("customBrushes." + entry.getKey()).scrollable().build());
-        }
-        
-        dockingManager.addFrame(new DockableFrameBuilder(createBrushSettingsPanel(), "Brush Settings", DOCK_SIDE_EAST, 2).withId("brushSettings").build());
+        });
+
+        areaManager.addPage(new DockableFrameBuilder(createToolPanel(), "Tools", GROUP_TOOLS).withIcon(Icons.get("pencil-ruler"))
+                .withSummary("The tools which shape the land, paint on it, add water and lava, and select parts of the map.").build());
+
+        areaManager.addPage(new DockableFrameBuilder(createToolSettingsPanel(), "Tool Settings", GROUP_TOOL_SETTINGS).withIcon(Icons.get("sliders-horizontal")).expand().scrollable()
+                .withSummary("The settings of the chosen tool, such as how far a flood spreads or the width of a path.").build());
+
+        // The four kinds of things that can be painted, each with a short explanation, from the most basic to the most
+        // specialised
+        // (the layer panel must be created first, since the terrain panel mirrors its terrain solo check box)
+        final JPanel layerPanel = createLayerPanel();
+        areaManager.addPage(new DockableFrameBuilder(createTerrainPanel(), "Terrain", GROUP_PAINT).withIcon(Icons.get("mountain-snow"))
+                .withDescription("The block type of the ground surface: grass, sand, stone, snow\u2026").scrollable().build());
+
+        areaManager.addPage(new DockableFrameBuilder(layerPanel, "Layers", GROUP_PAINT).withIcon(Icons.get("layers"))
+                .withDescription("Features added on top of or under the terrain: trees, caves, ores, frost\u2026 Toggle their visibility with the eye.").scrollable().build());
+
+        biomesPanelFrame = new DockableFrameBuilder(createBiomesPanelContainer(), "Biomes", GROUP_PAINT).withIcon(Icons.get("trees"))
+                .withDescription("The Minecraft biome of each area (grass colour, weather, mobs). Chosen automatically from the terrain unless you paint one.").scrollable().build();
+        areaManager.addPage(biomesPanelFrame);
+
+        areaManager.addPage(new DockableFrameBuilder(new PacksPanel(this::useTreeKind, this::usePlantPreset, this::useMaterialGroup, selectedColourScheme), "Packs", GROUP_PAINT).withIcon(Icons.get("package"))
+                .withDescription("Ready made trees, flowers, plants and mixes of blocks: click one to add it to the world and paint with it.").scrollable().build());
+
+        areaManager.addPage(new DockableFrameBuilder(createAnnotationsPanel(), "Annotations", GROUP_PAINT).withIcon(Icons.get("message-square-text"))
+                .withDescription("Coloured markings for planning the map. They are not exported, unless you enable that in the export settings.").scrollable().build());
+
+        final DockableFrame brushesPage = new DockableFrameBuilder(createBrushPanel(), "Brushes", GROUP_BRUSHES).withIcon(Icons.get("brush")).scrollable()
+                .withSummary("The shapes the tools work with: round and square brushes, and stamps of mountains, hills, volcanoes and valleys.").build();
+        // Brushes dropped here go to the Custom Brushes group
+        brushesPage.putClientProperty(KEY_BRUSH_GROUP, CUSTOM_BRUSHES_DEFAULT_TITLE);
+        brushesPage.putClientProperty(DockableFrame.KEY_ACTIONS, brushGroupActions(null));
+        areaManager.addPage(brushesPage);
+
+        addCustomBrushPages();
+
+        areaManager.addPage(new DockableFrameBuilder(createBrushSettingsPanel(), "Brush Settings", GROUP_PROPERTIES).withId("brushSettings").withIcon(Icons.get("settings-2")).scrollable()
+                .withSummary("The rotation and strength of the brush, and where it applies: the whole map or the selection, between two heights, on some terrains or layers, on slopes.").build());
+
+        areaManager.addPage(new DockableFrameBuilder(createSurroundingsPanel(), "Surroundings", GROUP_PROPERTIES).withId("surroundings").withIcon(Icons.get("map")).inCategory(CATEGORY_WORLD)
+                .withDescription("The world seed, and a preview of the land Minecraft will generate around the map.").scrollable().build());
 
         infoPanel = createInfoPanel();
-        dockingManager.addFrame(new DockableFrameBuilder(infoPanel, "Info", DOCK_SIDE_EAST, 2).withId("infoPanel").expand().withIcon(loadScaledIcon("information")).build());
+        areaManager.addPage(new DockableFrameBuilder(infoPanel, "Info", GROUP_PROPERTIES).withId("infoPanel").expand().withIcon(Icons.get("info")).inCategory(CATEGORY_WORLD)
+                .withSummary("Everything about the place under the mouse: its height, slope, terrain, layers, biome and water.").build());
 
-        if (config.getDefaultJideLayoutData() != null) {
-            dockingManager.loadLayoutFrom(new ByteArrayInputStream(config.getDefaultJideLayoutData()));
-        } else {
-            dockingManager.resetToDefault();
+        // The built-in arrangements, from which the workspaces are made (the sizes are in pixels at 100%: "a" is the
+        // size of what the area shows, "*" the room left over)
+        final String layout = "H[270=V[a=L(tools,tools);a=L(toolSettings,toolSettings);*=L(paint,terrain)];*=L(map,map);320=V[a=L(brushes,brushes);*=L(properties,brushSettings)]]";
+        areaManager.addTemplate("layout", "Layout", "layout-dashboard", "All the panels around the map, as when WorldPainter starts", layout);
+        areaManager.addTemplate("sculpting", "Sculpting", "mountain", "The tools, their settings and those of the brush on one side of the map and the brushes on the other, to shape the land",
+                "H[270=V[a=L(tools,tools);a=L(toolSettings,toolSettings);*=L(properties,brushSettings)];*=L(map,map);320=L(brushes,brushes)]");
+        areaManager.addTemplate("painting", "Painting", "brush", "The terrain on one side of the map and the layers on the other, next to the tools and brushes",
+                "H[270=V[a=L(tools,tools);a=L(toolSettings,toolSettings);*=L(paint,terrain)];*=L(map,map);300=V[*=L(paint,layers);220=L(brushes,brushes);260=L(properties,brushSettings)]]");
+        areaManager.addTemplate("3d", "3D", "box", "The map and the 3D view side by side, to see the land take shape as you work",
+                "H[250=V[a=L(tools,tools);a=L(toolSettings,toolSettings);*=L(properties,brushSettings)];*=L(map,map);45%=L(view3d,view3d)]");
+        areaManager.addTemplate("minimal", "Minimal", "maximize", "Only the map: split it from a corner, or choose what to show with the button at its top left, to add panels", "L(map,map)");
+        if (! areaManager.loadState(config.getDefaultJideLayoutData())) {
+            areaManager.createDefaultWorkspaces();
         }
+        // Remember the arrangement, a little after each change
+        areaManager.setStateListener(() -> Configuration.getInstance().setDefaultJideLayoutData(areaManager.saveState()));
 
-        MouseAdapter viewListener = new MouseAdapter() {
+        viewListener = new MouseAdapter() {
             @Override
             public void mouseMoved(MouseEvent e) {
                 Point worldCoords = view.viewToWorld(e.getX(), e.getY());
@@ -2779,18 +3363,19 @@ public final class App extends JFrame implements BrushControl,
 
             @Override
             public void mouseWheelMoved(MouseWheelEvent e) {
-                if (e.isControlDown()) {
+                // (On a Mac, Cmd+scroll zooms too, since macOS may use Ctrl+scroll to zoom the whole screen)
+                if (e.isControlDown() || e.isMetaDown()) {
                     int oldZoom = view.getZoom(), zoom;
                     if (e.getWheelRotation() < 0) {
-                        zoom = Math.min(oldZoom - e.getWheelRotation(), 6);
+                        zoom = Math.min(oldZoom - e.getWheelRotation(), WorldPainter.MAX_ZOOM);
                     } else {
-                        zoom = Math.max(oldZoom - e.getWheelRotation(), -4);
+                        zoom = Math.max(oldZoom - e.getWheelRotation(), WorldPainter.MIN_ZOOM);
                     }
                     if (zoom != oldZoom) {
                         view.setZoom(zoom, e.getX(), e.getY());
                         updateZoomLabel();
-                        ACTION_ZOOM_IN.setEnabled(zoom < 6);
-                        ACTION_ZOOM_OUT.setEnabled(zoom > -4);
+                        ACTION_ZOOM_IN.setEnabled(zoom < WorldPainter.MAX_ZOOM);
+                        ACTION_ZOOM_OUT.setEnabled(zoom > WorldPainter.MIN_ZOOM);
                         ACTION_ZOOM_RESET.setEnabled(zoom != 0);
                     }
                 } else if (e.isAltDown() || e.isAltGraphDown()) {
@@ -2819,14 +3404,62 @@ public final class App extends JFrame implements BrushControl,
         view.addMouseMotionListener(viewListener);
         view.addMouseListener(viewListener);
         view.addMouseWheelListener(viewListener);
+        // The current tool works in whichever view of the map the mouse is in
+        view.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseEntered(MouseEvent e) {
+                if ((e.getModifiersEx() & (InputEvent.BUTTON1_DOWN_MASK | InputEvent.BUTTON2_DOWN_MASK | InputEvent.BUTTON3_DOWN_MASK)) == 0) {
+                    useMapView(view);
+                }
+            }
+        });
 
-        if (config.getShowCalloutCount() > 0) {
+        // The map and the 3D view can be shown in several areas at once, each with a view of its own, as the editors
+        // of Blender can
+        areaManager.allowCopies(PAGE_MAP, key -> {
+            final MapCopy copy = new MapCopy(this, view, key, selectedColourScheme, customBiomeManager);
+            mapCopies.put(key, copy);
+            return copy.getPage();
+        }, page -> {
+            final MapCopy copy = mapCopies.remove(page.getKey());
+            if (copy != null) {
+                copy.dispose();
+            }
+        });
+        areaManager.allowCopies(PAGE_3D, key -> {
+            final Terrain3DPanel panel = new Terrain3DPanel();
+            panel.setPopOutAction(null, false);
+            final DockableFrame page = new DockableFrame(key);
+            page.setTitle("3D View");
+            page.setFrameIcon(Icons.get("box", 16));
+            page.setGroup(GROUP_3D);
+            page.setDescription("Another 3D view of the map, with a camera of its own");
+            page.add(panel, BorderLayout.CENTER);
+            preview3D(page, panel);
+            terrain3DCopies.put(key, panel);
+            if (dimension != null) {
+                SwingUtilities.invokeLater(() -> {
+                    if ((dimension != null) && terrain3DCopies.containsKey(key)) {
+                        panel.setDimension(dimension, selectedColourScheme);
+                    }
+                });
+            }
+            return page;
+        }, page -> {
+            final Terrain3DPanel panel = terrain3DCopies.remove(page.getKey());
+            if (panel != null) {
+                panel.dispose();
+            }
+        });
+
+        if (false && (config.getShowCalloutCount() > 0)) {
+            // Replaced by explanatory tooltips on the controls
             BufferedImage callout = loadCallout("callout_1");
-            view.addOverlay("callout_1", 0, dockingManager.getFrame("tools"), callout);
+            view.addOverlay("callout_1", 0, areaManager.getPage("tools"), callout);
             callout = loadCallout("callout_2");
-            view.addOverlay("callout_2", -callout.getWidth(), dockingManager.getFrame("brushes"), callout);
+            view.addOverlay("callout_2", -callout.getWidth(), areaManager.getPage("brushes"), callout);
             callout = loadCallout("callout_3");
-            view.addOverlay("callout_3", 0, dockingManager.getFrame("layers"), callout);
+            view.addOverlay("callout_3", 0, areaManager.getPage("layers"), callout);
             config.setShowCalloutCount(config.getShowCalloutCount() - 1);
         }
 
@@ -2905,6 +3538,9 @@ public final class App extends JFrame implements BrushControl,
         inputMap.put(getKeyStroke(VK_MINUS,    platformCommandMask),                   ACTION_NAME_ZOOM_OUT);
         inputMap.put(getKeyStroke(VK_EQUALS,   platformCommandMask | SHIFT_DOWN_MASK), ACTION_NAME_ZOOM_IN);
         inputMap.put(getKeyStroke(VK_NUMPAD0,  platformCommandMask),                   ACTION_ZOOM_RESET.getName());
+        // [ and ] rotate the brush too, as in image editors, without a modifier which the operating system might use
+        inputMap.put(getKeyStroke(VK_OPEN_BRACKET, 0),                                 ACTION_ROTATE_BRUSH_LEFT.getName());
+        inputMap.put(getKeyStroke(VK_CLOSE_BRACKET, 0),                                ACTION_ROTATE_BRUSH_RIGHT.getName());
         inputMap.put(getKeyStroke(VK_SUBTRACT, ALT_DOWN_MASK),                         ACTION_ROTATE_BRUSH_LEFT.getName());
         inputMap.put(getKeyStroke(VK_MINUS,    ALT_DOWN_MASK),                         ACTION_ROTATE_BRUSH_LEFT.getName());
         inputMap.put(getKeyStroke(VK_ADD,      ALT_DOWN_MASK),                         ACTION_ROTATE_BRUSH_RIGHT.getName());
@@ -2983,9 +3619,12 @@ public final class App extends JFrame implements BrushControl,
         }
     }
 
+    /**
+     * The foot of the map: what is under the mouse on the left, and the memory use and the zoom on the right.
+     */
     private JPanel createStatusBar() {
         JPanel statusBar = new JPanel();
-        statusBar.setLayout(new FlowLayout(FlowLayout.LEADING));
+        statusBar.setLayout(new FlowLayout(FlowLayout.LEADING, 14, 3));
         StringBuilder warnings = new StringBuilder();
         Configuration config = Configuration.getInstance();
         if (config.isAutosaveEnabled() && config.isAutosaveInhibited()) {
@@ -2999,38 +3638,46 @@ public final class App extends JFrame implements BrushControl,
         }
         if (warnings.length() > 0) {
             JLabel warningsLabel = new JLabel(warnings.toString(), IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/error.png"), SwingConstants.LEADING);
-            warningsLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+            warningsLabel.setBorder(null);
             statusBar.add(warningsLabel);
         }
         locationLabel = new JLabel(MessageFormat.format(strings.getString("location.0.1"), "-99,999", "-99,999"));
-        locationLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        locationLabel.setBorder(null);
         statusBar.add(locationLabel);
         heightLabel = new JLabel(MessageFormat.format(strings.getString("height.0.of.1"), "-9,999", "9,999"));
-        heightLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        heightLabel.setBorder(null);
         statusBar.add(heightLabel);
         slopeLabel = new JLabel("Slope: 90°");
-        slopeLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        slopeLabel.setBorder(null);
         statusBar.add(slopeLabel);
         materialLabel = new JLabel(MessageFormat.format(strings.getString("material.0"), Material.MOSSY_COBBLESTONE.toString()));
-        materialLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        materialLabel.setBorder(null);
         statusBar.add(materialLabel);
         waterLabel = new JLabel(MessageFormat.format(strings.getString("fluid.level.1.depth.2"), 0, "-9,999", "9,999"));
-        waterLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        waterLabel.setBorder(null);
         statusBar.add(waterLabel);
         biomeLabel = new JLabel("Auto biome: Mega Spruce Taiga Hills (ID 161)");
-        biomeLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        biomeLabel.setBorder(null);
         statusBar.add(biomeLabel);
         radiusLabel = new JLabel(MessageFormat.format(strings.getString("radius.0"), 15984));
         radiusLabel.setToolTipText(strings.getString("scroll.the.mouse.wheel"));
-        radiusLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        radiusLabel.setBorder(null);
         statusBar.add(radiusLabel);
-        zoomLabel = new JLabel(MessageFormat.format(strings.getString("zoom.0"), 3200));
-        zoomLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
-        statusBar.add(zoomLabel);
+        zoomLabel = new JLabel("3200%", SwingConstants.CENTER);
+        zoomLabel.setBorder(null);
+        zoomLabel.setToolTipText("<html><b>Zoom</b><br>Click to reset to 100%</html>");
+        zoomLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        zoomLabel.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                ACTION_ZOOM_RESET.actionPerformed(new ActionEvent(zoomLabel, ActionEvent.ACTION_PERFORMED, null));
+            }
+        });
         final JProgressBar memoryBar = new JProgressBar();
-        memoryBar.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        memoryBar.setBorder(null);
         java.awt.Dimension preferredSize = memoryBar.getPreferredSize();
-        preferredSize.width = 100;
+        preferredSize.width = 80;
+        preferredSize.height = 6;
         memoryBar.setPreferredSize(preferredSize);
         memoryBar.addMouseListener(new MouseAdapter() {
             @Override
@@ -3041,7 +3688,6 @@ public final class App extends JFrame implements BrushControl,
                 System.gc();
             }
         });
-        statusBar.add(memoryBar);
         new Timer(2500, new ActionListener() {
             @Override
             public void actionPerformed(ActionEvent e) {
@@ -3057,24 +3703,60 @@ public final class App extends JFrame implements BrushControl,
             
             private final Runtime runtime = Runtime.getRuntime();
         }).start();
-        return statusBar;
+        // Compact, muted text, as in modern applications
+        for (Component component: statusBar.getComponents()) {
+            if (component instanceof JLabel) {
+                component.setFont(component.getFont().deriveFont(component.getFont().getSize2D() - 1f));
+                ((JLabel) component).putClientProperty(FlatClientProperties.STYLE, "foreground: $WorldPainter.mutedForeground");
+            }
+        }
+        zoomLabel.setFont(zoomLabel.getFont().deriveFont(zoomLabel.getFont().getSize2D() - 1f));
+        final JToolBar zoomBar = createHeaderToolBar();
+        zoomBar.add(memoryBar);
+        zoomBar.addSeparator();
+        zoomBar.add(ACTION_ZOOM_OUT);
+        zoomBar.add(zoomLabel);
+        zoomBar.add(ACTION_ZOOM_IN);
+        for (Component component: zoomBar.getComponents()) {
+            if (component instanceof AbstractButton) {
+                ((AbstractButton) component).setMargin(new Insets(1, 3, 1, 3));
+            }
+        }
+        // The labels are left out when the map is too narrow for them, rather than pushing the zoom out of sight
+        final JPanel foot = new JPanel(new BorderLayout(8, 0));
+        foot.setBorder(new HairlineBorder(true, false, false, false, new Insets(0, 4, 0, 4)));
+        statusBar.setOpaque(false);
+        foot.add(statusBar, BorderLayout.CENTER);
+        foot.add(zoomBar, BorderLayout.EAST);
+        return foot;
     }
 
     private JPanel createToolPanel() {
-        JPanel toolPanel = new JPanel();
-        toolPanel.setLayout(new GridLayout(0, 4));
+        // The tools are grouped by what they do: shape the land, paint on it (terrain, layers, biomes), water and lava,
+        // and selection and other tools
+        final JPanel sculptPanel = new JPanel(new ResponsiveGridLayout(2, 4)), paintPanel = new JPanel(new ResponsiveGridLayout(2, 4));
+        final JPanel waterPanel = new JPanel(new ResponsiveGridLayout(2, 4)), otherPanel = new JPanel(new ResponsiveGridLayout(2, 4));
         // TODO: use function keys as accelerators?
-        toolPanel.add(createButtonForOperation(new SprayPaint(view), 'r'));
-        toolPanel.add(createButtonForOperation(new Pencil(view), 'p'));
-        toolPanel.add(createButtonForOperation(new Fill(view), 'l'));
-        toolPanel.add(createButtonForOperation(new Text(view), 'x'));
+        sculptPanel.add(createButtonForOperation(new Height(view), 'h'));
+        sculptPanel.add(createButtonForOperation(new Flatten(view), 'a'));
+        sculptPanel.add(createButtonForOperation(new Smooth(view), 's'));
+        sculptPanel.add(createButtonForOperation(new SmoothHalfBlocks(view)));
+        sculptPanel.add(createButtonForOperation(new RaiseMountain(view), 'm'));
+        sculptPanel.add(createButtonForOperation(new RaisePyramid(view)));
+        sculptPanel.add(createButtonForOperation(new RaiseRotatedPyramid(view)));
+        sculptPanel.add(createButtonForOperation(new PathTool(view)));
 
-        toolPanel.add(createButtonForOperation(new Flood(view, false), 'f'));
-        toolPanel.add(createButtonForOperation(new Flood(view, true)));
-        toolPanel.add(createButtonForOperation(new Sponge(view)));
-        eyedropperToggleButton = new JToggleButton(loadScaledIcon("eyedropper"));
+        paintPanel.add(createButtonForOperation(new Pencil(view), 'p'));
+        paintPanel.add(createButtonForOperation(new SprayPaint(view), 'r'));
+        paintPanel.add(createButtonForOperation(new Fill(view), 'l'));
+
+        waterPanel.add(createButtonForOperation(new Flood(view, false), 'f'));
+        waterPanel.add(createButtonForOperation(new Flood(view, true)));
+        waterPanel.add(createButtonForOperation(new Sponge(view)));
+        eyedropperToggleButton = org.pepsoft.worldpainter.help.ToolCard.toggleButton();
+        eyedropperToggleButton.setIcon(Icons.get("pipette", 18));
         eyedropperToggleButton.setMnemonic('y');
-        eyedropperToggleButton.setMargin(App.BUTTON_INSETS);
+        styleToolButton(eyedropperToggleButton);
         eyedropperToggleButton.addActionListener(e -> {
             if (mapSelectionController.isSelectionActive()) {
                 // The user clicked on the eyedropper while it was already selected
@@ -3107,33 +3789,34 @@ public final class App extends JFrame implements BrushControl,
                 }
             });
         });
-        eyedropperToggleButton.setToolTipText("Eyedropper: Select a paint from the map (Alt+y)");
+        eyedropperToggleButton.setToolTipText(richToolTip("Eyedropper", "Pick a terrain or layer from the map to paint with", "Alt+Y"));
+        org.pepsoft.worldpainter.help.ToolCard.install(eyedropperToggleButton, org.pepsoft.worldpainter.help.ToolCards.eyedropper("Alt+Y"));
         eyedropperToggleButton.putClientProperty(KEY_HELP_KEY, "Operation/Eyedropper");
-        toolPanel.add(eyedropperToggleButton);
-
-        toolPanel.add(createButtonForOperation(new Height(view), 'h'));
-        toolPanel.add(createButtonForOperation(new Flatten(view), 'a'));
-        toolPanel.add(createButtonForOperation(new Smooth(view), 's'));
-        toolPanel.add(createButtonForOperation(new RaiseMountain(view), 'm'));
+        paintPanel.add(eyedropperToggleButton);
 
 //        toolPanel.add(createButtonForOperation(new Erode(view, this, mapDragControl), 'm'));
-        toolPanel.add(createButtonForOperation(new SetSpawnPoint(view)));
-        final JButton button = new JButton(loadScaledIcon("globals"));
-        button.setMargin(App.BUTTON_INSETS);
+        final JButton button = org.pepsoft.worldpainter.help.ToolCard.button();
+        button.setIcon(Icons.get("globe", 18));
+        styleToolButton(button);
         button.addActionListener(e -> showGlobalOperations());
-        button.setToolTipText(strings.getString("global.operations.fill.or.clear.the.world.with.a.terrain.biome.or.layer"));
+        button.setToolTipText(richToolTip("Global operations", "Fill or clear the whole world (or the selection) with a terrain, biome or layer", null));
+        org.pepsoft.worldpainter.help.ToolCard.install(button, org.pepsoft.worldpainter.help.ToolCards.globalOperations());
         button.putClientProperty(KEY_HELP_KEY, "Operation/GlobalOperations");
-        toolPanel.add(button);
-        toolPanel.add(createButtonForOperation(new RaiseRotatedPyramid(view)));
-        toolPanel.add(createButtonForOperation(new RaisePyramid(view)));
+        paintPanel.add(button);
+        paintPanel.add(createButtonForOperation(new Text(view), 'x'));
 
         final AbstractButton copySelectionButton = createButtonForOperation(new CopySelectionOperation(view));
         copySelectionButton.setEnabled(selectionState.getValue());
-        toolPanel.add(createButtonForOperation(new EditSelectionOperation(view, selectionState)));
-        toolPanel.add(copySelectionButton);
-        final JButton clearSelectionButton = new JButton(loadScaledIcon("clear_selection"));
+        final AbstractButton dragSelectionButton = createButtonForOperation(new RectangleSelectionOperation(view));
+        final AbstractButton brushSelectionButton = createButtonForOperation(new EditSelectionOperation(view, selectionState));
+        org.pepsoft.worldpainter.selection.SelectionShapes.setTools(dragSelectionButton, brushSelectionButton);
+        otherPanel.add(dragSelectionButton);
+        otherPanel.add(brushSelectionButton);
+        otherPanel.add(copySelectionButton);
+        final JButton clearSelectionButton = org.pepsoft.worldpainter.help.ToolCard.button();
+        clearSelectionButton.setIcon(Icons.get("square-x", 18));
         clearSelectionButton.setEnabled(selectionState.getValue());
-        clearSelectionButton.setMargin(App.BUTTON_INSETS);
+        styleToolButton(clearSelectionButton);
         clearSelectionButton.addActionListener(e -> {
             if (dimension == null) {
                 DesktopUtils.beep();
@@ -3156,27 +3839,61 @@ public final class App extends JFrame implements BrushControl,
             // TODO: make this work correctly with undo/redo, and make "inside selection" ineffective when there is no selection, to avoid confusion
 //            selectionState.setValue(false);
         });
-        clearSelectionButton.setToolTipText("Clear the selection");
+        clearSelectionButton.setToolTipText(richToolTip("Clear selection", "Remove the current selection", null));
+        org.pepsoft.worldpainter.help.ToolCard.install(clearSelectionButton, org.pepsoft.worldpainter.help.ToolCards.clearSelection());
         selectionState.addObserver((o, selectionMayBePresent) -> {
             copySelectionButton.setEnabled((boolean) selectionMayBePresent);
             clearSelectionButton.setEnabled((boolean) selectionMayBePresent);
         });
         clearSelectionButton.putClientProperty(KEY_HELP_KEY, "Operation/ClearSelection");
-        toolPanel.add(clearSelectionButton);
-
-        while ((toolPanel.getComponentCount() % 4) != 0) {
-            toolPanel.add(Box.createGlue());
-        }
+        otherPanel.add(clearSelectionButton);
+        otherPanel.add(createButtonForOperation(new SetSpawnPoint(view)));
         for (Operation operation: operations) {
             operation.setView(view);
-            toolPanel.add(createButtonForOperation(operation));
+            otherPanel.add(createButtonForOperation(operation));
         }
 
+        final JPanel toolPanel = new JPanel(new GridBagLayout());
+        final GridBagConstraints constraints = new GridBagConstraints();
+        constraints.gridwidth = GridBagConstraints.REMAINDER;
+        constraints.fill = GridBagConstraints.HORIZONTAL;
+        constraints.anchor = GridBagConstraints.FIRST_LINE_START;
+        constraints.weightx = 1.0;
+        // The kind of each tool, for the colour of its light in the Tactile theme
+        for (Object[] section: new Object[][] {{sculptPanel, "sculpt"}, {paintPanel, "paint"}, {waterPanel, "water"}, {otherPanel, "select"}}) {
+            for (Component component: ((JPanel) section[0]).getComponents()) {
+                if (component instanceof JComponent) {
+                    ((JComponent) component).putClientProperty(org.pepsoft.worldpainter.laf.Tactile.KEY_KIND, section[1]);
+                }
+            }
+        }
+        addToolSection(toolPanel, constraints, "Sculpt terrain", "mountain", "Change the shape of the land: raise, lower, flatten, smooth", sculptPanel, true);
+        addToolSection(toolPanel, constraints, "Paint", "brush", "Paint the selected terrain, layer or biome onto the land, without changing its shape", paintPanel, false);
+        addToolSection(toolPanel, constraints, "Water", "waves", "Flood areas with water or lava, or dry them out", waterPanel, false);
+        addToolSection(toolPanel, constraints, "Selection & more", "square-dashed-mouse-pointer", "Select, copy and clear areas, and other tools", otherPanel, false);
+        constraints.weighty = 1.0;
+        toolPanel.add(Box.createGlue(), constraints);
         return toolPanel;
+    }
+
+    /**
+     * Add a titled group of tools to the tool panel, with an icon and an explanation in its tool tip.
+     */
+    private static void addToolSection(JPanel toolPanel, GridBagConstraints constraints, String title, String icon, String description, JPanel tools, boolean first) {
+        final JLabel label = createSectionLabel(title);
+        label.setIcon(Icons.muted(icon, 12));
+        label.setIconTextGap(5);
+        label.setToolTipText(richToolTip(title, description, null));
+        constraints.insets = new Insets(first ? 2 : 8, 4, 3, 4);
+        toolPanel.add(label, constraints);
+        constraints.insets = new Insets(0, 0, 0, 0);
+        toolPanel.add(tools, constraints);
     }
 
     private JPanel createToolSettingsPanel() {
         toolSettingsPanel = new JPanel(new BorderLayout());
+        toolSettingsEmptyState = new org.pepsoft.worldpainter.design.EmptyState("sliders-horizontal", "No tool chosen", "Choose a tool in the Tools panel to see its settings here");
+        toolSettingsPanel.add(toolSettingsEmptyState, BorderLayout.CENTER);
         return toolSettingsPanel;
     }
     
@@ -3184,22 +3901,20 @@ public final class App extends JFrame implements BrushControl,
         final JPanel layerPanel = new JPanel();
         layerPanel.setLayout(new GridBagLayout());
         GridBagConstraints constraints = new GridBagConstraints();
-        constraints.insets = new Insets(1, 1, 1, 1);
+        constraints.insets = new Insets(1, 2, 1, 2);
+        constraints.fill = GridBagConstraints.HORIZONTAL;
 
-        JideLabel label = new JideLabel("Show");
-        label.setOrientation(SwingConstants.VERTICAL);
-        label.setClockwise(false);
-        label.setMinimumSize(label.getPreferredSize());
-        constraints.anchor = GridBagConstraints.SOUTH;
-        layerPanel.add(label, constraints);
-        label = new JideLabel("Solo");
-        label.setOrientation(SwingConstants.VERTICAL);
-        label.setClockwise(false);
-        label.setMinimumSize(label.getPreferredSize());
-        layerPanel.add(label, constraints);
+        // Search field, filtering the rows by name
+        final JTextField searchField = new JTextField();
+        searchField.putClientProperty(FlatClientProperties.PLACEHOLDER_TEXT, "Search layers");
+        searchField.putClientProperty(FlatClientProperties.TEXT_FIELD_LEADING_ICON, Icons.muted("search", 14));
+        searchField.putClientProperty(FlatClientProperties.TEXT_FIELD_SHOW_CLEAR_BUTTON, true);
         constraints.gridwidth = GridBagConstraints.REMAINDER;
         constraints.weightx = 1.0;
-        layerPanel.add(new JLabel(), constraints);
+        constraints.insets = new Insets(4, 2, 6, 2);
+        layerPanel.add(searchField, constraints);
+        constraints.insets = new Insets(1, 2, 1, 2);
+        final Map<String, List<Component>> searchableRows = new LinkedHashMap<>();
         
         Configuration config = Configuration.getInstance();
         constraints.anchor = GridBagConstraints.WEST;
@@ -3208,18 +3923,43 @@ public final class App extends JFrame implements BrushControl,
         terrainSoloCheckBox = (JCheckBox) terrainComponents.get(1);
         terrainModeComboBox = (JComboBox<TerrainMode>) terrainComponents.get(2);
         LayoutUtils.addRowOfComponents(layerPanel, constraints, terrainComponents);
-        LayoutUtils.addRowOfComponents(layerPanel, constraints, createLayerButton(FLUIDS_AS_LAYER, (char) 0, false, false));
+        searchableRows.put("terrain", terrainComponents);
+        List<Component> row = createLayerButton(FLUIDS_AS_LAYER, (char) 0, false, false);
+        LayoutUtils.addRowOfComponents(layerPanel, constraints, row);
+        searchableRows.put(FLUIDS_AS_LAYER.getName().toLowerCase(), row);
         for (Layer layer: layers) {
-            LayoutUtils.addRowOfComponents(layerPanel, constraints, createLayerButton(layer, layer.getMnemonic()));
+            row = createLayerButton(layer, layer.getMnemonic());
+            LayoutUtils.addRowOfComponents(layerPanel, constraints, row);
+            searchableRows.put(layer.getName().toLowerCase(), row);
         }
         if (! config.isEasyMode()) {
-            LayoutUtils.addRowOfComponents(layerPanel, constraints, createLayerButton(Populate.INSTANCE, 'p'));
+            row = createLayerButton(Populate.INSTANCE, 'p');
+            LayoutUtils.addRowOfComponents(layerPanel, constraints, row);
+            searchableRows.put(Populate.INSTANCE.getName().toLowerCase(), row);
         }
-        LayoutUtils.addRowOfComponents(layerPanel, constraints, createLayerButton(ReadOnly.INSTANCE, 'o'));
+        row = createLayerButton(ReadOnly.INSTANCE, 'o');
+        LayoutUtils.addRowOfComponents(layerPanel, constraints, row);
+        searchableRows.put(ReadOnly.INSTANCE.getName().toLowerCase(), row);
+        searchField.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
+            @Override public void insertUpdate(javax.swing.event.DocumentEvent e) { filter(); }
+            @Override public void removeUpdate(javax.swing.event.DocumentEvent e) { filter(); }
+            @Override public void changedUpdate(javax.swing.event.DocumentEvent e) { filter(); }
 
-        final JButton addLayerButton = new JButton(loadScaledIcon("plus"));
-        addLayerButton.setToolTipText(strings.getString("add.a.custom.layer"));
-        addLayerButton.setMargin(App.BUTTON_INSETS);
+            private void filter() {
+                final String query = searchField.getText().trim().toLowerCase();
+                searchableRows.forEach((name, components) -> {
+                    final boolean visible = query.isEmpty() || name.contains(query);
+                    components.forEach(component -> component.setVisible(visible));
+                });
+                layerPanel.revalidate();
+                layerPanel.repaint();
+            }
+        });
+
+        final JButton addLayerButton = new JButton("Add custom layer", Icons.get("plus", 14));
+        addLayerButton.setToolTipText(richToolTip("Add custom layer", strings.getString("add.a.custom.layer"), null));
+        addLayerButton.putClientProperty(FlatClientProperties.BUTTON_TYPE, FlatClientProperties.BUTTON_TYPE_BORDERLESS);
+        addLayerButton.setHorizontalAlignment(SwingConstants.LEADING);
         addLayerButton.addActionListener(e -> {
             if (dimension == null) {
                 DesktopUtils.beep();
@@ -3232,14 +3972,9 @@ public final class App extends JFrame implements BrushControl,
                 customLayerMenu.show(layerPanel, addLayerButton.getX() + addLayerButton.getWidth(), addLayerButton.getY());
             }
         });
-        JPanel spacer = new JPanel();
-        constraints.gridwidth = 1;
-        constraints.weightx = 0.0;
-        layerPanel.add(spacer, constraints);
-        spacer = new JPanel();
-        layerPanel.add(spacer, constraints);
         constraints.gridwidth = GridBagConstraints.REMAINDER;
         constraints.weightx = 1.0;
+        constraints.insets = new Insets(6, 2, 1, 2);
         layerPanel.add(addLayerButton, constraints);
 
         layerPanel.putClientProperty(KEY_ICON, ICON_LAYERS);
@@ -3334,9 +4069,10 @@ public final class App extends JFrame implements BrushControl,
         Configuration config = Configuration.getInstance();
         constraints.anchor = GridBagConstraints.FIRST_LINE_START;
         constraints.weightx = 0.0;
-        JCheckBox checkBox = new JCheckBox("Show:");
-        checkBox.setHorizontalTextPosition(SwingConstants.LEADING);
-        checkBox.setToolTipText("Uncheck to hide biomes from view (it will still be exported)");
+        JCheckBox checkBox = new JCheckBox("Show biomes");
+        styleIconToggle(checkBox, Icons.muted("eye-off", 16), Icons.get("eye", 16));
+        checkBox.setIconTextGap(6);
+        checkBox.setToolTipText(richToolTip("Show biomes", "Show or hide the painted biomes on the map (they are exported either way)", null));
         checkBox.addActionListener(e -> {
             if (checkBox.isSelected()) {
                 hiddenLayers.remove(Biome.INSTANCE);
@@ -3351,9 +4087,10 @@ public final class App extends JFrame implements BrushControl,
             biomesPanelContainer.add(checkBox, constraints);
         }
 
-        JCheckBox soloCheckBox = new JCheckBox("Solo:");
-        soloCheckBox.setHorizontalTextPosition(SwingConstants.LEADING);
-        soloCheckBox.setToolTipText("<html>Check to show <em>only</em> the biomes (the other layers are still exported)</html>");
+        JCheckBox soloCheckBox = new JCheckBox("Solo");
+        styleIconToggle(soloCheckBox, Icons.muted("focus", 16), Icons.accent("focus", 16));
+        soloCheckBox.setIconTextGap(6);
+        soloCheckBox.setToolTipText(richToolTip("Solo", "Show <em>only</em> the biomes (the other layers are still exported)", null));
         soloCheckBox.addActionListener(new SoloCheckboxHandler(soloCheckBox, Biome.INSTANCE));
         layerSoloCheckBoxes.put(Biome.INSTANCE, soloCheckBox);
         if (! config.isEasyMode()) {
@@ -3388,10 +4125,11 @@ public final class App extends JFrame implements BrushControl,
         Configuration config = Configuration.getInstance();
         constraints.anchor = GridBagConstraints.FIRST_LINE_START;
         constraints.weightx = 0.0;
-        JCheckBox checkBox = new JCheckBox("Show:");
-        checkBox.setHorizontalTextPosition(SwingConstants.LEADING);
+        JCheckBox checkBox = new JCheckBox("Show annotations");
+        styleIconToggle(checkBox, Icons.muted("eye-off", 16), Icons.get("eye", 16));
+        checkBox.setIconTextGap(6);
         checkBox.setSelected(true);
-        checkBox.setToolTipText("Uncheck to hide annotations from view");
+        checkBox.setToolTipText(richToolTip("Show annotations", "Show or hide the annotations on the map", null));
         checkBox.addActionListener(e -> {
             if (checkBox.isSelected()) {
                 hiddenLayers.remove(Annotations.INSTANCE);
@@ -3406,9 +4144,10 @@ public final class App extends JFrame implements BrushControl,
             layerPanel.add(checkBox, constraints);
         }
 
-        JCheckBox soloCheckBox = new JCheckBox("Solo:");
-        soloCheckBox.setHorizontalTextPosition(SwingConstants.LEADING);
-        soloCheckBox.setToolTipText("<html>Check to show <em>only</em> the annotations (the other layers are still exported)</html>");
+        JCheckBox soloCheckBox = new JCheckBox("Solo");
+        styleIconToggle(soloCheckBox, Icons.muted("focus", 16), Icons.accent("focus", 16));
+        soloCheckBox.setIconTextGap(6);
+        soloCheckBox.setToolTipText(richToolTip("Solo", "Show <em>only</em> the annotations (the other layers are still exported)", null));
         soloCheckBox.addActionListener(new SoloCheckboxHandler(soloCheckBox, Annotations.INSTANCE));
         layerSoloCheckBoxes.put(Annotations.INSTANCE, soloCheckBox);
         if (! config.isEasyMode()) {
@@ -3416,7 +4155,7 @@ public final class App extends JFrame implements BrushControl,
             layerPanel.add(soloCheckBox, constraints);
         }
 
-        JPanel colourGrid = new JPanel(new GridLayout(0, 4));
+        JPanel colourGrid = new JPanel(new ResponsiveGridLayout(2, 6));
         for (int i = 1; i < 16; i++) {
             final int layerValue = i;
             JToggleButton button = new JToggleButton(createScaledColourIcon(Annotations.getColour(layerValue, selectedColourScheme)));
@@ -3438,6 +4177,9 @@ public final class App extends JFrame implements BrushControl,
             button.putClientProperty(KEY_PAINT_ID, createDiscreteLayerPaintId(Annotations.INSTANCE, layerValue));
             colourGrid.add(button);
         }
+        constraints.gridwidth = GridBagConstraints.REMAINDER;
+        constraints.fill = HORIZONTAL;
+        constraints.weightx = 1.0;
         layerPanel.add(colourGrid, constraints);
 
         layerControls.put(Annotations.INSTANCE, new LayerControls(Annotations.INSTANCE, checkBox, soloCheckBox));
@@ -3476,112 +4218,132 @@ public final class App extends JFrame implements BrushControl,
             terrainPanel.add(checkBoxSoloTerrain, constraints);
         }
 
-        JPanel buttonPanel = new JPanel(new GridLayout(0, 5));
-        // Surface
-        buttonPanel.add(createTerrainButton(GRASS));
-        buttonPanel.add(createTerrainButton(PERMADIRT));
-        buttonPanel.add(createTerrainButton(SAND));
-        buttonPanel.add(createTerrainButton(GRASS_PATH));
-        buttonPanel.add(createTerrainButton(PODZOL));
+        // Search field, filtering the terrain types by name
+        final JTextField searchField = new JTextField();
+        searchField.putClientProperty(FlatClientProperties.PLACEHOLDER_TEXT, "Search terrain");
+        searchField.putClientProperty(FlatClientProperties.TEXT_FIELD_LEADING_ICON, Icons.muted("search", 14));
+        searchField.putClientProperty(FlatClientProperties.TEXT_FIELD_SHOW_CLEAR_BUTTON, true);
+        constraints.fill = HORIZONTAL;
+        constraints.weightx = 1.0;
+        constraints.insets = new Insets(4, 2, 4, 2);
+        terrainPanel.add(searchField, constraints);
 
-        buttonPanel.add(createTerrainButton(BARE_GRASS));
-        buttonPanel.add(createTerrainButton(MOSS));
-        buttonPanel.add(createTerrainButton(MUD));
-        buttonPanel.add(createTerrainButton(GRAVEL));
-        buttonPanel.add(createTerrainButton(CLAY));
+        // The terrain types in families, each a grid which uses the whole width of the panel
+        final Map<JLabel, List<AbstractButton>> sections = new LinkedHashMap<>();
+        addTerrainSection(terrainPanel, constraints, sections, "Grass & soil", GRASS, BARE_GRASS, PERMADIRT, PODZOL, GRASS_PATH, MOSS, PALE_MOSS, MUD, MYCELIUM, CLAY, GRAVEL);
+        addTerrainSection(terrainPanel, constraints, sections, "Stone", STONE_MIX, STONE, ROCK, GRANITE, DIORITE, ANDESITE, CALCITE, TUFF, DEEPSLATE, COBBLESTONE, MOSSY_COBBLESTONE, BEDROCK);
+        addTerrainSection(terrainPanel, constraints, sections, "Sand & desert", SAND, BEACHES, DESERT, SANDSTONE, RED_SAND, RED_SANDSTONE, RED_DESERT, MESA, HARDENED_CLAY);
+        addTerrainSection(terrainPanel, constraints, sections, "Snow, water & lava", DEEP_SNOW, WATER, OBSIDIAN, MAGMA, LAVA);
+        addTerrainSection(terrainPanel, constraints, sections, "Terracotta", WHITE_STAINED_CLAY, LIGHT_GREY_STAINED_CLAY, GREY_STAINED_CLAY, BLACK_STAINED_CLAY, BROWN_STAINED_CLAY, RED_STAINED_CLAY, ORANGE_STAINED_CLAY, YELLOW_STAINED_CLAY, LIME_STAINED_CLAY, GREEN_STAINED_CLAY, CYAN_STAINED_CLAY, LIGHT_BLUE_STAINED_CLAY, BLUE_STAINED_CLAY, PURPLE_STAINED_CLAY, MAGENTA_STAINED_CLAY, PINK_STAINED_CLAY);
+        addTerrainSection(terrainPanel, constraints, sections, "Nether & End", NETHERRACK, BASALT, BLACKSTONE, NETHERLIKE, SOUL_SAND, SOUL_SOIL, WARPED_NYLIUM, CRIMSON_NYLIUM, END_STONE);
 
-        buttonPanel.add(createTerrainButton(STONE_MIX));
-        buttonPanel.add(createTerrainButton(GRANITE));
-        buttonPanel.add(createTerrainButton(DIORITE));
-        buttonPanel.add(createTerrainButton(ANDESITE));
-        buttonPanel.add(createTerrainButton(CALCITE));
-
-        buttonPanel.add(createTerrainButton(COBBLESTONE));
-        buttonPanel.add(createTerrainButton(MOSSY_COBBLESTONE));
-        buttonPanel.add(createTerrainButton(STONE));
-        buttonPanel.add(createTerrainButton(DEEPSLATE));
-        buttonPanel.add(createTerrainButton(ROCK));
-
-        buttonPanel.add(createTerrainButton(TUFF));
-        buttonPanel.add(createTerrainButton(BEDROCK));
-        buttonPanel.add(createTerrainButton(MYCELIUM));
-        buttonPanel.add(createTerrainButton(PALE_MOSS));
-        buttonPanel.add(Box.createGlue());
-
-        buttonPanel.add(createTerrainButton(OBSIDIAN));
-        buttonPanel.add(createTerrainButton(MAGMA));
-        buttonPanel.add(createTerrainButton(LAVA));
-        buttonPanel.add(Box.createGlue());
-        buttonPanel.add(Box.createGlue());
-
-        buttonPanel.add(createTerrainButton(DESERT));
-        buttonPanel.add(createTerrainButton(SANDSTONE));
-        buttonPanel.add(createTerrainButton(RED_SAND));
-        buttonPanel.add(createTerrainButton(RED_SANDSTONE));
-        buttonPanel.add(createTerrainButton(RED_DESERT));
-
-        buttonPanel.add(createTerrainButton(WHITE_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(ORANGE_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(MAGENTA_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(LIGHT_BLUE_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(YELLOW_STAINED_CLAY));
-
-        buttonPanel.add(createTerrainButton(LIME_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(PINK_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(GREY_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(LIGHT_GREY_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(CYAN_STAINED_CLAY));
-
-        buttonPanel.add(createTerrainButton(PURPLE_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(BLUE_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(BROWN_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(GREEN_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(RED_STAINED_CLAY));
-
-        buttonPanel.add(createTerrainButton(BLACK_STAINED_CLAY));
-        buttonPanel.add(createTerrainButton(HARDENED_CLAY));
-        buttonPanel.add(createTerrainButton(MESA));
-        buttonPanel.add(Box.createGlue());
-        buttonPanel.add(Box.createGlue());
-
-        buttonPanel.add(createTerrainButton(BEACHES));
-        buttonPanel.add(createTerrainButton(WATER));
-        buttonPanel.add(createTerrainButton(DEEP_SNOW));
-        buttonPanel.add(Box.createGlue());
-        buttonPanel.add(Box.createGlue());
-
-        // Nether
-        buttonPanel.add(createTerrainButton(NETHERRACK));
-        buttonPanel.add(createTerrainButton(BASALT));
-        buttonPanel.add(createTerrainButton(BLACKSTONE));
-        buttonPanel.add(createTerrainButton(NETHERLIKE));
-        buttonPanel.add(Box.createGlue());
-
-        buttonPanel.add(createTerrainButton(SOUL_SAND));
-        buttonPanel.add(createTerrainButton(SOUL_SOIL));
-        buttonPanel.add(createTerrainButton(WARPED_NYLIUM));
-        buttonPanel.add(createTerrainButton(CRIMSON_NYLIUM));
-        buttonPanel.add(Box.createGlue());
-
-        // End
-        buttonPanel.add(createTerrainButton(END_STONE));
-        buttonPanel.add(Box.createGlue());
-        buttonPanel.add(Box.createGlue());
-        buttonPanel.add(Box.createGlue());
-        buttonPanel.add(Box.createGlue());
+        // Ready made mixes of blocks: clicking one adds it as a custom terrain type and selects it
+        for (MaterialGroup.Family family: MaterialGroup.Family.values()) {
+            final JLabel label = createSectionLabel(family.toString());
+            constraints.insets = new Insets(8, 4, 3, 4);
+            terrainPanel.add(label, constraints);
+            final JPanel grid = new JPanel(new ResponsiveGridLayout(2, 6));
+            final List<AbstractButton> buttons = new ArrayList<>();
+            for (MaterialGroup group: MaterialGroup.values()) {
+                if (group.getFamily() != family) {
+                    continue;
+                }
+                final MixedMaterial material = group.newMaterial();
+                final JToggleButton button = org.pepsoft.worldpainter.help.ToolCard.toggleButton();
+                button.setIcon(new ImageIcon(material.getIcon(selectedColourScheme)));
+                button.setMargin(App.SMALLER_BUTTON_INSETS);
+                button.setToolTipText(group.toString());
+                org.pepsoft.worldpainter.help.ToolCard.install(button, () -> org.pepsoft.worldpainter.help.CompositionCards.forMaterialToAdd(group.toString(), material, selectedColourScheme));
+                button.putClientProperty(KEY_SEARCH_TEXT, (group + " " + family + " mix").toLowerCase());
+                // Paint with it straight from this panel, setting it up as a custom terrain type the first time
+                paintButtonGroup.add(button);
+                button.addItemListener(e -> {
+                    if (e.getStateChange() == ItemEvent.SELECTED) {
+                        final Terrain terrain = installMaterialGroup(group);
+                        if (terrain == null) {
+                            paintButtonGroup.clearSelection();
+                            return;
+                        }
+                        button.putClientProperty(KEY_PAINT_ID, createTerrainPaintId(terrain));
+                        paintUpdater = () -> {
+                            paint = PaintFactory.createTerrainPaint(terrain);
+                            paintChanged();
+                        };
+                        paintUpdater.updatePaint();
+                    }
+                });
+                grid.add(button);
+                buttons.add(button);
+            }
+            constraints.insets = new Insets(0, 2, 0, 2);
+            terrainPanel.add(grid, constraints);
+            sections.put(label, buttons);
+        }
 
         // Custom terrains
+        final JLabel customLabel = createSectionLabel("Custom");
+        constraints.insets = new Insets(8, 4, 3, 4);
+        terrainPanel.add(customLabel, constraints);
+        final JPanel customPanel = new JPanel(new ResponsiveGridLayout(2, 6));
         JButton addCustomTerrainButton = new JButton(ACTION_SHOW_CUSTOM_TERRAIN_POPUP);
         addCustomTerrainButton.setMargin(App.BUTTON_INSETS);
-        buttonPanel.add(addCustomTerrainButton);
-        terrainPanel.add(buttonPanel, constraints);
+        customPanel.add(addCustomTerrainButton);
+        constraints.insets = new Insets(0, 2, 0, 2);
+        terrainPanel.add(customPanel, constraints);
+
+        searchField.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
+            @Override public void insertUpdate(javax.swing.event.DocumentEvent e) { filter(); }
+            @Override public void removeUpdate(javax.swing.event.DocumentEvent e) { filter(); }
+            @Override public void changedUpdate(javax.swing.event.DocumentEvent e) { filter(); }
+
+            private void filter() {
+                final String text = searchField.getText().trim().toLowerCase();
+                sections.forEach((label, buttons) -> {
+                    boolean anyVisible = false;
+                    for (AbstractButton button: buttons) {
+                        final boolean visible = text.isEmpty() || ((String) button.getClientProperty(KEY_SEARCH_TEXT)).contains(text);
+                        button.setVisible(visible);
+                        anyVisible |= visible;
+                    }
+                    label.setVisible(anyVisible);
+                    buttons.get(0).getParent().setVisible(anyVisible);
+                });
+                terrainPanel.revalidate();
+                terrainPanel.repaint();
+            }
+        });
+
+        // Keep the sections at the top
+        constraints.weighty = 1.0;
+        terrainPanel.add(Box.createGlue(), constraints);
 
         return terrainPanel;
     }
     
+    /**
+     * Add a family of terrain types to the terrain panel: a heading, and a grid of buttons which uses the whole width of
+     * the panel.
+     */
+    private void addTerrainSection(JPanel terrainPanel, GridBagConstraints constraints, Map<JLabel, List<AbstractButton>> sections, String title, Terrain... terrains) {
+        final JLabel label = createSectionLabel(title);
+        constraints.insets = new Insets(sections.isEmpty() ? 2 : 8, 4, 3, 4);
+        terrainPanel.add(label, constraints);
+        final JPanel grid = new JPanel(new ResponsiveGridLayout(2, 6));
+        final List<AbstractButton> buttons = new ArrayList<>();
+        for (Terrain terrain: terrains) {
+            final JToggleButton button = createTerrainButton(terrain);
+            button.putClientProperty(KEY_SEARCH_TEXT, (terrain.getName() + " " + title).toLowerCase());
+            grid.add(button);
+            buttons.add(button);
+        }
+        constraints.insets = new Insets(0, 2, 0, 2);
+        terrainPanel.add(grid, constraints);
+        sections.put(label, buttons);
+    }
+
     private JPanel createCustomTerrainPanel() {
         customTerrainPanel = new JPanel();
-        customTerrainPanel.setLayout(new GridLayout(0, 4));
+        customTerrainPanel.setLayout(new ResponsiveGridLayout(2, 6));
 
         JButton addCustomTerrainButton = new JButton(ACTION_SHOW_CUSTOM_TERRAIN_POPUP);
         addCustomTerrainButton.setMargin(App.BUTTON_INSETS);
@@ -3590,58 +4352,324 @@ public final class App extends JFrame implements BrushControl,
         return customTerrainPanel;
     }
     
+    /**
+     * The brushes panel: a few basic shapes, followed by the terrain stamps for sculpting recognisable landforms.
+     */
+    /**
+     * The surroundings panel: the world seed, and a preview of the land Minecraft will generate around the map for
+     * that seed.
+     */
+    private JPanel createSurroundingsPanel() {
+        final JPanel panel = new JPanel(new GridBagLayout());
+        final GridBagConstraints constraints = new GridBagConstraints();
+        constraints.gridwidth = GridBagConstraints.REMAINDER;
+        constraints.fill = GridBagConstraints.HORIZONTAL;
+        constraints.weightx = 1.0;
+        constraints.insets = new Insets(2, 4, 2, 4);
+
+        showSurroundingsCheckBox = new JCheckBox("Show what lies beyond the map");
+        showSurroundingsCheckBox.setToolTipText(richToolTip("Surroundings", "Show, fading out around the map, the land Minecraft will generate around it for this seed, to anticipate what the edges of the map will border on", null));
+        showSurroundingsCheckBox.addActionListener(e -> applySurroundings());
+        panel.add(showSurroundingsCheckBox, constraints);
+
+        final JPanel marginPanel = new JPanel(new BorderLayout(6, 0));
+        marginPanel.add(new JLabel("Margin"), BorderLayout.WEST);
+        surroundingsMarginSlider = new JSlider(64, 1024, 300);
+        surroundingsMarginSlider.setToolTipText(richToolTip("Margin", "How far beyond the edges of the map to show, in blocks", null));
+        final JLabel marginLabel = new JLabel("300");
+        surroundingsMarginSlider.addChangeListener(e -> {
+            marginLabel.setText(Integer.toString(surroundingsMarginSlider.getValue()));
+            if (! surroundingsMarginSlider.getValueIsAdjusting()) {
+                applySurroundings();
+            }
+        });
+        marginPanel.add(surroundingsMarginSlider, BorderLayout.CENTER);
+        marginPanel.add(marginLabel, BorderLayout.EAST);
+        panel.add(marginPanel, constraints);
+
+        constraints.insets = new Insets(10, 4, 2, 4);
+        panel.add(createSectionLabel("World seed"), constraints);
+        constraints.insets = new Insets(2, 4, 2, 4);
+        final JPanel seedPanel = new JPanel(new BorderLayout(4, 0));
+        seedField = new JTextField();
+        seedField.setToolTipText(richToolTip("World seed", "The seed Minecraft uses to generate the world around the map. Type a number or any text, then press Enter", null));
+        seedField.addActionListener(e -> setSeedFromField());
+        seedField.addFocusListener(new java.awt.event.FocusAdapter() {
+            @Override
+            public void focusLost(java.awt.event.FocusEvent e) {
+                setSeedFromField();
+            }
+        });
+        seedPanel.add(seedField, BorderLayout.CENTER);
+        final JButton randomSeedButton = new JButton(Icons.get("sparkles", 16));
+        randomSeedButton.setToolTipText(richToolTip("Random seed", "Pick a new random world seed", null));
+        randomSeedButton.addActionListener(e -> setSeed(new Random().nextLong()));
+        seedPanel.add(randomSeedButton, BorderLayout.EAST);
+        panel.add(seedPanel, constraints);
+
+        findSeedButton = new JButton("Find a matching seed\u2026", Icons.get("search", 16));
+        findSeedButton.setToolTipText(richToolTip("Find a matching seed", "Search for a seed for which the land around the map matches the biomes along its edges (for instance spruce forest where the map has spruce, ocean where it has water)", null));
+        findSeedButton.addActionListener(e -> findMatchingSeed());
+        panel.add(findSeedButton, constraints);
+
+        blendIntoSeedButton = new JButton("Blend edges into this seed…", Icons.get("blend", 16));
+        blendIntoSeedButton.setToolTipText(richToolTip("Blend edges into this seed", "Add a band of land around the map which goes over smoothly into the height, biomes and surface Minecraft will generate beyond it for the world seed", null));
+        blendIntoSeedButton.addActionListener(e -> blendEdgesIntoSeed(true));
+        panel.add(blendIntoSeedButton, constraints);
+
+        surroundingsNoteLabel = new JLabel(" ");
+        surroundingsNoteLabel.putClientProperty(FlatClientProperties.STYLE, "font: -1; foreground: $WorldPainter.mutedForeground");
+        panel.add(surroundingsNoteLabel, constraints);
+        return panel;
+    }
+
+    /**
+     * Whether the biomes Minecraft generates around the map can be predicted for the current dimension (only for the
+     * surface of Minecraft 1.18+ maps with the default or large biomes generator).
+     */
+    private boolean isSurroundingsSupported() {
+        if ((world == null) || (dimension == null) || (! dimension.getAnchor().equals(NORMAL_DETAIL))) {
+            return false;
+        }
+        final org.pepsoft.util.Version version = world.getPlatform().getAttribute(ATTRIBUTE_MC_VERSION);
+        final Generator generator = dimension.getGenerator().getType();
+        return (version != null) && version.isAtLeast(new org.pepsoft.util.Version(1, 18)) && ((generator == Generator.DEFAULT) || (generator == Generator.LARGE_BIOMES));
+    }
+
+    private void updateSurroundingsPanel() {
+        if (seedField == null) {
+            return;
+        }
+        final boolean supported = isSurroundingsSupported();
+        seedField.setText((dimension != null) ? Long.toString(dimension.getMinecraftSeed()) : "");
+        seedField.setEnabled(dimension != null);
+        showSurroundingsCheckBox.setEnabled(supported);
+        surroundingsMarginSlider.setEnabled(supported);
+        findSeedButton.setEnabled(supported);
+        blendIntoSeedButton.setEnabled(supported);
+        surroundingsNoteLabel.setText(supported ? "<html>Biomes as generated by Minecraft 1.18 to 26.x.</html>" : "<html>Available for the surface of Minecraft 1.18+ maps with the Default or Large Biomes world type.</html>");
+        applySurroundings();
+    }
+
+    private void applySurroundings() {
+        if (view == null) {
+            return;
+        }
+        if ((showSurroundingsCheckBox != null) && showSurroundingsCheckBox.isSelected() && isSurroundingsSupported()) {
+            final boolean large = dimension.getGenerator().getType() == Generator.LARGE_BIOMES;
+            view.setSurroundings(new VanillaBiomeSource(dimension.getMinecraftSeed(), large), surroundingsMarginSlider.getValue());
+        } else if (view.getSurroundings() != null) {
+            view.setSurroundings(null, 0);
+        }
+    }
+
+    private void setSeedFromField() {
+        if ((dimension == null) || (seedField == null)) {
+            return;
+        }
+        final String text = seedField.getText().trim();
+        if (text.isEmpty()) {
+            return;
+        }
+        long seed;
+        try {
+            seed = Long.parseLong(text);
+        } catch (NumberFormatException e) {
+            // Like Minecraft, use the hash code of a non numeric seed
+            seed = text.hashCode();
+        }
+        if (seed != dimension.getMinecraftSeed()) {
+            setSeed(seed);
+        }
+    }
+
+    private void setSeed(long seed) {
+        if (dimension == null) {
+            return;
+        }
+        dimension.setMinecraftSeed(seed);
+        seedField.setText(Long.toString(seed));
+        applySurroundings();
+    }
+
+    private void findMatchingSeed() {
+        if (! isSurroundingsSupported()) {
+            DesktopUtils.beep();
+            return;
+        }
+        final boolean large = dimension.getGenerator().getType() == Generator.LARGE_BIOMES;
+        final SeedSearchDialog dialog = new SeedSearchDialog(this, dimension, large, dimension.getMinecraftSeed());
+        dialog.setVisible(true);
+        if (! dialog.isCancelled()) {
+            setSeed(dialog.getSelectedSeed());
+            if (! showSurroundingsCheckBox.isSelected()) {
+                showSurroundingsCheckBox.setSelected(true);
+                applySurroundings();
+            }
+            if (dialog.isBlendEdges()) {
+                blendEdgesIntoSeed(false);
+            }
+        }
+    }
+
+    /**
+     * Add a band of land around the map which goes over smoothly into the land Minecraft generates for the world seed.
+     *
+     * @param ask Whether to ask the user for the width of the band first.
+     */
+    private void blendEdgesIntoSeed(boolean ask) {
+        if (! isSurroundingsSupported()) {
+            DesktopUtils.beep();
+            return;
+        }
+        int width = 100;
+        if (ask) {
+            final JSpinner widthSpinner = new JSpinner(new SpinnerNumberModel(100, 16, 1024, 16));
+            final JPanel message = new JPanel(new BorderLayout(0, 8));
+            message.add(new JLabel("<html><div style=\"width: 360px\">Add land around the map which goes over smoothly into the height, biomes and surface Minecraft generates beyond it for seed <b>" + dimension.getMinecraftSeed() + "</b>, so that the map joins the land around it.<br><br>Width of the transition, in blocks:</div></html>"), BorderLayout.CENTER);
+            message.add(widthSpinner, BorderLayout.SOUTH);
+            if (JOptionPane.showConfirmDialog(this, message, "Blend Edges into the Seed", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) {
+                return;
+            }
+            width = (Integer) widthSpinner.getValue();
+        }
+        final boolean large = dimension.getGenerator().getType() == Generator.LARGE_BIOMES;
+        final org.pepsoft.worldpainter.procedural.EdgeBlendOperation operation = new org.pepsoft.worldpainter.procedural.EdgeBlendOperation();
+        operation.setWidth(width);
+        operation.setPlacement(org.pepsoft.worldpainter.procedural.EdgeBlendOperation.Placement.OUTSIDE);
+        operation.setCurve(org.pepsoft.worldpainter.procedural.EdgeBlendOperation.Curve.SMOOTH);
+        operation.setIrregularity(0.3f);
+        operation.setVanillaTarget(new VanillaBiomeSource(dimension.getMinecraftSeed(), large));
+        operation.setApplyTerrain(true);
+        operation.setApplyWater(true);
+        operation.setWaterLevel(62);
+        operation.setSeed(dimension.getMinecraftSeed());
+        final Dimension dimension = this.dimension;
+        final Set<Point> tilesBefore = new HashSet<>(dimension.getTileCoords());
+        dimension.setEventsInhibited(true);
+        dimension.rememberChanges();
+        view.setInhibitUpdates(true);
+        try {
+            final Dimension result = ProgressDialog.executeTask(this, new ProgressTask<Dimension>() {
+                @Override
+                public String getName() {
+                    return "Blending the edges into the seed";
+                }
+
+                @Override
+                public Dimension execute(ProgressReceiver progressReceiver) throws OperationCancelled {
+                    operation.apply(dimension, progressReceiver);
+                    return dimension;
+                }
+            });
+            if (result == null) {
+                if (dimension.undoChanges()) {
+                    dimension.clearRedo();
+                }
+                AddedTiles.remove(dimension, tilesBefore);
+            } else {
+                // Undo can take the added tiles away again
+                AddedTiles.record(dimension, tilesBefore);
+                dimension.armSavePoint();
+            }
+        } finally {
+            view.setInhibitUpdates(false);
+            dimension.setEventsInhibited(false);
+        }
+        applySurroundings();
+    }
+
     private JPanel createBrushPanel() {
-        JPanel optionsPanel = new JPanel();
-        optionsPanel.setLayout(new GridBagLayout());
-        JPanel brushPanel = new JPanel(new GridLayout(0, 3));
-        brushPanel.add(createBrushButton(SymmetricBrush.SPIKE_CIRCLE));
-        brushPanel.add(createBrushButton(SymmetricBrush.SPIKE_SQUARE));
-        brushPanel.add(createBrushButton(new BitmapBrush(App.class.getResourceAsStream("resources/brush_noise.png"), strings.getString("noise"))));
-
-        brushPanel.add(createBrushButton(SymmetricBrush.LINEAR_CIRCLE));
-        brushPanel.add(createBrushButton(SymmetricBrush.LINEAR_SQUARE));
-        brushPanel.add(createBrushButton(new BitmapBrush(App.class.getResourceAsStream("resources/brush_cracked_earth.png"), strings.getString("cracks"))));
-        
-        brushPanel.add(createBrushButton(SymmetricBrush.COSINE_CIRCLE));
-        brushPanel.add(createBrushButton(SymmetricBrush.COSINE_SQUARE));
-        brushPanel.add(createBrushButton(SymmetricBrush.CONSTANT_CIRCLE));
-
-        brushPanel.add(createBrushButton(SymmetricBrush.PLATEAU_CIRCLE));
-        brushPanel.add(createBrushButton(SymmetricBrush.PLATEAU_SQUARE));
-        brushPanel.add(createBrushButton(SymmetricBrush.CONSTANT_SQUARE));
-        
-        brushPanel.add(createBrushButton(SymmetricBrush.DOME_CIRCLE));
-        brushPanel.add(createBrushButton(SymmetricBrush.DOME_SQUARE));
-        
-        GridBagConstraints constraints = new GridBagConstraints();
+        final JPanel optionsPanel = new JPanel(new GridBagLayout());
+        final GridBagConstraints constraints = new GridBagConstraints();
         constraints.gridwidth = GridBagConstraints.REMAINDER;
         constraints.anchor = GridBagConstraints.FIRST_LINE_START;
+        constraints.fill = GridBagConstraints.HORIZONTAL;
         constraints.weightx = 1.0;
-        constraints.insets = new Insets(1, 1, 1, 1);
-        optionsPanel.add(brushPanel, constraints);
+        constraints.insets = new Insets(2, 4, 2, 4);
+
+        optionsPanel.add(createSectionLabel("Basic"), constraints);
+        final JPanel basicPanel = new JPanel(new ResponsiveGridLayout(2, 3));
+        basicPanel.add(createBrushButton(SymmetricBrush.COSINE_CIRCLE));
+        basicPanel.add(createBrushButton(SymmetricBrush.PLATEAU_CIRCLE));
+        basicPanel.add(createBrushButton(SymmetricBrush.CONSTANT_SQUARE));
+        basicPanel.add(createBrushButton(SymmetricBrush.LINEAR_CIRCLE));
+        basicPanel.add(createBrushButton(SymmetricBrush.SPIKE_CIRCLE));
+        basicPanel.add(createBrushButton(SymmetricBrush.DOME_CIRCLE));
+        optionsPanel.add(basicPanel, constraints);
+
+        // Terrain stamps, for sculpting recognisable landforms in one stroke with the height tools
+        for (Map.Entry<String, List<Brush>> family: TerrainStamps.createBrushesByFamily().entrySet()) {
+            constraints.insets = new Insets(10, 4, 2, 4);
+            optionsPanel.add(createSectionLabel(family.getKey()), constraints);
+            constraints.insets = new Insets(2, 4, 2, 4);
+            final JPanel stampsPanel = new JPanel(new ResponsiveGridLayout(2, 3));
+            for (Brush stamp: family.getValue()) {
+                stampsPanel.add(createBrushButton(stamp));
+            }
+            optionsPanel.add(stampsPanel, constraints);
+        }
+
+        // Your own brushes, in groups of their own
+        constraints.insets = new Insets(10, 4, 2, 4);
+        optionsPanel.add(createSectionLabel("Your brushes"), constraints);
+        constraints.insets = new Insets(2, 4, 2, 4);
+        final JPanel ownBrushesPanel = new JPanel(new org.pepsoft.worldpainter.util.WrapLayout(4, 2));
+        for (Action action: brushGroupActions(null)) {
+            final JButton button = new JButton(action);
+            button.putClientProperty(FlatClientProperties.STYLE, "font: -1");
+            button.setFocusable(false);
+            ownBrushesPanel.add(button);
+        }
+        optionsPanel.add(ownBrushesPanel, constraints);
+        final JLabel ownBrushesHint = new JLabel("<html>Brushes are greyscale images: white paints, black doesn't. Each group has a page of its own; drag a brush onto another group to move it.</html>");
+        ownBrushesHint.putClientProperty(FlatClientProperties.STYLE, "font: -2; foreground: $WorldPainter.mutedForeground");
+        optionsPanel.add(ownBrushesHint, constraints);
 
         optionsPanel.putClientProperty(KEY_ICON, createBrushThumbnail(SymmetricBrush.COSINE_CIRCLE, Math.round(16 * getUIScale())));
-
         return optionsPanel;
+    }
+
+    /**
+     * A small, muted, upper case label introducing a section of a panel.
+     */
+    static JLabel createSectionLabel(String text) {
+        final JLabel label = new JLabel(text.toUpperCase());
+        label.putClientProperty(FlatClientProperties.STYLE, "font: -2 bold; foreground: $WorldPainter.mutedForeground");
+        return label;
     }
 
     private JPanel createCustomBrushPanel(String title, BrushGroup brushGroup) {
         JPanel customBrushesPanel = new JPanel();
         customBrushesPanel.setLayout(new GridBagLayout());
-        JPanel customBrushPanel = new JPanel(new GridLayout(0, 3));
+        JPanel customBrushPanel = new JPanel(new ResponsiveGridLayout(2, 3));
         for (Brush customBrush: brushGroup.brushes) {
             customBrushPanel.add(createBrushButton(customBrush));
         }
+        // After the brushes, a button to add more
+        final JButton addButton = new JButton(Icons.muted("plus", 18));
+        addButton.putClientProperty(FlatClientProperties.BUTTON_TYPE, FlatClientProperties.BUTTON_TYPE_TOOLBAR_BUTTON);
+        addButton.setFocusable(false);
+        addButton.setToolTipText(richToolTip("Add brushes", "Add brushes made from images (greyscale: white paints, black doesn't) to this group. Drag a brush onto another group, or right click it, to move it", null));
+        addButton.addActionListener(e -> addBrushes(brushGroup.name));
+        customBrushPanel.add(addButton);
+        customBrushesPanel.putClientProperty(KEY_BRUSH_GROUP, brushGroup.name);
         
         GridBagConstraints constraints = new GridBagConstraints();
         constraints.gridwidth = GridBagConstraints.REMAINDER;
         constraints.anchor = GridBagConstraints.FIRST_LINE_START;
         constraints.weightx = 1.0;
+        // As wide as the area, so that the brushes fill it in as many columns as fit, as the built-in ones do
+        constraints.fill = GridBagConstraints.HORIZONTAL;
         constraints.insets = new Insets(1, 1, 1, 1);
         customBrushesPanel.add(customBrushPanel, constraints);
 
         if (brushGroup.icon != null) {
             customBrushesPanel.putClientProperty(KEY_ICON, new ImageIcon(scaleIcon(brushGroup.icon, 16)));
+        } else if (! brushGroup.brushes.isEmpty()) {
+            // The shape of the first brush of the group, which tells groups apart better than the first letter of
+            // their names
+            customBrushesPanel.putClientProperty(KEY_ICON, createBrushThumbnail(brushGroup.brushes.get(0).clone(), round(16 * getUIScale())));
         } else {
             customBrushesPanel.putClientProperty(KEY_ICON, createScaledLetterIcon(title.charAt(0), darkMode ? WHITE : BLACK));
         }
@@ -3670,14 +4698,9 @@ public final class App extends JFrame implements BrushControl,
             levelLabel.setText("Intensity: " + ((value < 52) ? (value - 1) : value) + " %");
             if ((! programmaticChange) && (! levelSlider.getValueIsAdjusting())) {
                 float newLevel = value / 100.0f;
-                if (activeOperation instanceof PaintOperation) {
-                    level = newLevel;
+                level = newLevel;
+                if (activeOperation instanceof MouseOrTabletOperation) {
                     ((MouseOrTabletOperation) activeOperation).setLevel(level);
-                } else {
-                    toolLevel = newLevel;
-                    if (activeOperation instanceof MouseOrTabletOperation) {
-                        ((MouseOrTabletOperation) activeOperation).setLevel(toolLevel);
-                    }
                 }
                 brush.setLevel(newLevel);
             }
@@ -3693,17 +4716,14 @@ public final class App extends JFrame implements BrushControl,
             int value = brushRotationSlider.getValue();
             brushRotationLabel.setText("Rotation: " + ((value < 0) ? (((value - 7) / 15) * 15) : (((value + 7) / 15) * 15)) + "°");
             if ((! programmaticChange) && (! brushRotationSlider.getValueIsAdjusting())) {
-                if (activeOperation instanceof PaintOperation) {
-                    brushRotation = value;
-                } else {
-                    toolBrushRotation = value;
-                }
+                brushRotation = value;
                 updateBrushRotation();
             }
         });
         
         constraints.insets = new Insets(3, 1, 1, 1);
         brushRotationLabel = new JLabel("Rotation: 0°");
+        org.pepsoft.worldpainter.help.ToolCard.showOnHover(brushRotationLabel, org.pepsoft.worldpainter.help.OptionCards.rotation());
         brushSettingsPanel.add(brushRotationLabel, constraints);
         
         constraints.fill = HORIZONTAL;
@@ -3718,6 +4738,7 @@ public final class App extends JFrame implements BrushControl,
         constraints.fill = GridBagConstraints.NONE;
         constraints.insets = new Insets(3, 1, 1, 1);
         levelLabel = new JLabel("Intensity: 50 %");
+        org.pepsoft.worldpainter.help.ToolCard.showOnHover(levelLabel, org.pepsoft.worldpainter.help.OptionCards.intensity());
         brushSettingsPanel.add(levelLabel, constraints);
         
         constraints.fill = HORIZONTAL;
@@ -3733,8 +4754,13 @@ public final class App extends JFrame implements BrushControl,
         constraints.insets = new Insets(3, 1, 1, 1);
         brushSettingsPanel.add(new JLabel("Options"), constraints);
         
+        constraints.fill = HORIZONTAL;
         constraints.insets = new Insets(1, 1, 1, 1);
         brushSettingsPanel.add(brushOptions, constraints);
+
+        // Keep everything at the top if there is room left over
+        constraints.weighty = 1.0;
+        brushSettingsPanel.add(Box.createVerticalGlue(), constraints);
 
         brushSettingsPanel.putClientProperty(KEY_ICON, ICON_SETTINGS);
 
@@ -3742,7 +4768,7 @@ public final class App extends JFrame implements BrushControl,
     }
 
     private void updateBrushRotation() {
-        final int desiredBrushRotation = (activeOperation instanceof PaintOperation) ? brushRotation : toolBrushRotation;
+        final int desiredBrushRotation = brushRotation;
         if (desiredBrushRotation != previousBrushRotation) {
 //            long start = System.currentTimeMillis();
             if (activeOperation instanceof BrushOperation) {
@@ -3770,7 +4796,7 @@ public final class App extends JFrame implements BrushControl,
         if (! (brush instanceof BitmapBrush)) {
             return;
         }
-        final int desiredBrushRotation = (activeOperation instanceof PaintOperation) ? brushRotation : toolBrushRotation;
+        final int desiredBrushRotation = brushRotation;
         final Icon thumbnail = (Icon) button.getClientProperty(KEY_THUMBNAIL);
         if (thumbnail != null) {
             if ((desiredBrushRotation == 0) || (! button.isSelected())){
@@ -3794,6 +4820,7 @@ public final class App extends JFrame implements BrushControl,
         menuBar.add(createFileMenu());
         menuBar.add(createEditMenu());
         menuBar.add(createViewMenu());
+        menuBar.add(createGenerateMenu());
         Configuration config = Configuration.getInstance();
         if (! config.isEasyMode()) {
             menuBar.add(createToolsMenu());
@@ -4087,26 +5114,34 @@ public final class App extends JFrame implements BrushControl,
     }
 
     private void openPreferences() {
-        final Configuration config = Configuration.getInstance();
         final PreferencesDialog dialog = new PreferencesDialog(App.this, selectedColourScheme);
+        dialog.setApplyListener(this::applyPreferences);
         dialog.setVisible(true);
         if (! dialog.isCancelled()) {
-            setMaxRadius(config.getMaximumBrushSize());
-            if (! config.isAutosaveInhibited()) {
-                if (config.isAutosaveEnabled()) {
-                    autosaveTimer.setInitialDelay(config.getAutosaveDelay());
-                    autosaveTimer.setDelay(config.getAutosaveDelay() / 2);
-                    if (! autosaveTimer.isRunning()) {
-                        autosaveTimer.start();
-                    }
-                } else {
-                    autosaveTimer.stop();
-                    try {
-                        rotateAutosaveFile();
-                    } catch (RuntimeException | Error e2) {
-                        logger.error("An exception occurred while trying to rotate the autosave", e2);
-                        beepAndShowWarning(this, "An error occurred while trying to clear the autosave.\nWorldPainter may try to load the autosave on the next start.\nIf this keeps happening, please report it to the author.", "Clearing Autosave Failed");
-                    }
+            applyPreferences();
+        }
+    }
+
+    /**
+     * Put the preferences into effect, after they have been changed with OK or Apply.
+     */
+    private void applyPreferences() {
+        final Configuration config = Configuration.getInstance();
+        setMaxRadius(config.getMaximumBrushSize());
+        if (! config.isAutosaveInhibited()) {
+            if (config.isAutosaveEnabled()) {
+                autosaveTimer.setInitialDelay(config.getAutosaveDelay());
+                autosaveTimer.setDelay(config.getAutosaveDelay() / 2);
+                if (! autosaveTimer.isRunning()) {
+                    autosaveTimer.start();
+                }
+            } else {
+                autosaveTimer.stop();
+                try {
+                    rotateAutosaveFile();
+                } catch (RuntimeException | Error e2) {
+                    logger.error("An exception occurred while trying to rotate the autosave", e2);
+                    beepAndShowWarning(this, "An error occurred while trying to clear the autosave.\nWorldPainter may try to load the autosave on the next start.\nIf this keeps happening, please report it to the author.", "Clearing Autosave Failed");
                 }
             }
         }
@@ -4179,6 +5214,21 @@ public final class App extends JFrame implements BrushControl,
         }
         menu.add(colourSchemeMenu);
 
+        // What the map shows, as the bar at the top of the map chooses
+        final JMenu viewModeMenu = new JMenu("Show on the Map");
+        final ButtonGroup viewModeGroup = new ButtonGroup();
+        final Map<TileRenderer.ViewMode, JRadioButtonMenuItem> viewModeItems = new EnumMap<>(TileRenderer.ViewMode.class);
+        for (TileRenderer.ViewMode mode: TileRenderer.ViewMode.values()) {
+            final JRadioButtonMenuItem item = new JRadioButtonMenuItem(mode.getDisplayName(), mode == view.getViewMode());
+            item.setToolTipText(MapModeBar.getDescription(mode));
+            item.addActionListener(e -> view.setViewMode(mode));
+            viewModeGroup.add(item);
+            viewModeItems.put(mode, item);
+            viewModeMenu.add(item);
+        }
+        view.addPropertyChangeListener("viewMode", e -> viewModeItems.get(view.getViewMode()).setSelected(true));
+        menu.add(viewModeMenu);
+
         menuItem = new JMenuItem(strings.getString("configure.view") + "...");
         menuItem.addActionListener(e -> {
             if (dimension == null) {
@@ -4197,29 +5247,13 @@ public final class App extends JFrame implements BrushControl,
         
         menu.addSeparator();
 
-        JMenu workspaceLayoutMenu = new JMenu("Workspace layout");
-
-        menuItem = new JMenuItem(ACTION_RESET_DOCKS);
-        menuItem.setMnemonic('r');
-        workspaceLayoutMenu.add(menuItem);
-
-        menuItem = new JMenuItem(ACTION_RESET_ALL_DOCKS);
-        menuItem.setMnemonic('a');
-        workspaceLayoutMenu.add(menuItem);
-
-        ACTION_LOAD_LAYOUT.setEnabled(config.getDefaultJideLayoutData() != null);
-        menuItem = new JMenuItem(ACTION_LOAD_LAYOUT);
-        menuItem.setMnemonic('l');
-        workspaceLayoutMenu.add(menuItem);
-
-        menuItem = new JMenuItem(ACTION_SAVE_LAYOUT);
-        menuItem.setMnemonic('s');
-        workspaceLayoutMenu.add(menuItem);
-        menu.add(workspaceLayoutMenu);
+        menu.add(areaManager.createWorkspacesMenu("Workspaces"));
+        menu.add(areaManager.createAreaMenu("Area"));
+        menu.add(areaManager.createPanelsMenu("Panels"));
 
         menu.addSeparator();
         
-        menuItem = new JMenuItem(strings.getString("show.3d.view") + "...");
+        menuItem = new JMenuItem("Block 3D view (separate window)...");
         menuItem.addActionListener(e -> {
             Point focusPoint = view.getViewCentreInWorldCoords();
             if (threeDeeFrame != null) {
@@ -4264,6 +5298,173 @@ public final class App extends JFrame implements BrushControl,
         return menu;
     }
 
+    private JMenu createGenerateMenu() {
+        final JMenu menu = new JMenu("Generate");
+        menu.setMnemonic('g');
+
+        JMenuItem menuItem = new JMenuItem("Node graph terrain\u2026", Icons.get("workflow"));
+        menuItem.setToolTipText("Design a height map by wiring noise, filter and erosion nodes together, with a live preview, and apply it to the whole map or the selection");
+        menuItem.setAccelerator(getKeyStroke(VK_N, PLATFORM_COMMAND_MASK | SHIFT_DOWN_MASK));
+        menuItem.addActionListener(e -> showNodeGraph());
+        menu.add(menuItem);
+
+        menuItem = new JMenuItem("Blend map edges\u2026");
+        menuItem.setToolTipText("Progressively blend the edges of the map into the surrounding terrain instead of ending in a cliff");
+        menuItem.addActionListener(e -> showEdgeBlend());
+        menu.add(menuItem);
+
+        menu.putClientProperty(KEY_HELP_KEY, "Menu/Generate");
+        return menu;
+    }
+
+    /**
+     * Add a kind of tree from the tree pack to the world as a layer, unless it already is, and select it for painting.
+     */
+    private void useTreeKind(org.pepsoft.worldpainter.layers.bo2.TreePack.Kind kind) {
+        usePackLayer(kind.getLayerName(), Bo2Layer.class, () -> org.pepsoft.worldpainter.layers.bo2.TreePack.createLayer(kind));
+    }
+
+    /**
+     * Add a preset of plants to the world as a plant layer, unless it already is, and select it for painting.
+     */
+    private void usePlantPreset(org.pepsoft.worldpainter.layers.plants.PlantLayerPresets.Preset preset) {
+        usePackLayer(preset.getLayerName(), org.pepsoft.worldpainter.layers.plants.PlantLayer.class, () -> org.pepsoft.worldpainter.layers.plants.PlantLayerPresets.create(preset));
+    }
+
+    private void usePackLayer(String name, Class<? extends CustomLayer> type, java.util.function.Supplier<CustomLayer> factory) {
+        if (dimension == null) {
+            DesktopUtils.beep();
+            return;
+        }
+        CustomLayer layer = null;
+        for (CustomLayer existing: getCustomLayers()) {
+            if (type.isInstance(existing) && existing.getName().equals(name)) {
+                layer = existing;
+                break;
+            }
+        }
+        if (layer == null) {
+            layer = factory.get();
+            layer.setPalette(PacksPanel.PALETTE);
+            customLayerController.registerCustomLayer(layer, true);
+        }
+        selectPaint(createLayerPaintId(layer));
+    }
+
+    /**
+     * Add a mix of blocks as a custom terrain type, unless it already is one, and select it for painting.
+     */
+    private void useMaterialGroup(MaterialGroup group) {
+        final Terrain terrain = installMaterialGroup(group);
+        if (terrain != null) {
+            // Select it without switching to the Custom Terrain panel, so that the user stays where they are
+            customMaterialButtons[terrain.getCustomTerrainIndex()].setSelected(true);
+        }
+    }
+
+    /**
+     * The custom terrain type for a mix of blocks: the one which already has it, or a free one which is set up with it
+     * (with its button in the Custom Terrain panel, which is not brought to the front).
+     *
+     * @return The terrain type, or {@code null} if there is no world or all custom terrain types are in use.
+     */
+    private Terrain installMaterialGroup(MaterialGroup group) {
+        if (dimension == null) {
+            DesktopUtils.beep();
+            return null;
+        }
+        for (int i = 0; i < CUSTOM_TERRAIN_COUNT; i++) {
+            if (Terrain.isCustomMaterialConfigured(i) && group.toString().equals(Terrain.getCustomMaterial(i).getName())) {
+                if (customMaterialButtons[i] == null) {
+                    addButtonForNewCustomTerrain(i, Terrain.getCustomMaterial(i), false);
+                }
+                return Terrain.getCustomTerrain(i);
+            }
+        }
+        final int index = findNextCustomTerrainIndex();
+        if (index < 0) {
+            beepAndShowWarning(this, "All " + CUSTOM_TERRAIN_COUNT + " custom terrain types are in use.", "No Free Custom Terrain");
+            return null;
+        }
+        addButtonForNewCustomTerrain(index, MixedMaterialManager.getInstance().register(group.newMaterial()), false);
+        return Terrain.getCustomTerrain(index);
+    }
+
+    /**
+     * A number for naming the layers generated by tools (bridges, tunnels), higher than that of any such layer so far.
+     */
+    public int nextGeneratedLayerNumber() {
+        int highest = 0;
+        for (Collection<CustomLayer> layers: getCustomLayersByPalette().values()) {
+            for (CustomLayer layer: layers) {
+                final String name = layer.getName();
+                final int space = name.lastIndexOf(' ');
+                if ((space > 0) && (name.startsWith("Bridge ") || name.startsWith("Tunnel "))) {
+                    try {
+                        highest = Math.max(highest, Integer.parseInt(name.substring(space + 1)));
+                    } catch (NumberFormatException e) {
+                        // Not one of ours
+                    }
+                }
+            }
+        }
+        return highest + 1;
+    }
+
+    /**
+     * Show layers which a tool created (such as the bridges and tunnels of a path) in the layer panels, so that the
+     * user can edit and paint with them.
+     */
+    public void registerGeneratedLayers(List<CustomLayer> layers) {
+        for (CustomLayer layer: layers) {
+            customLayerController.registerCustomLayer(layer, false);
+        }
+        // Undoing the operation which created them takes them out again
+        generatedLayers.addAll(layers);
+        // And the material mixes it painted, which were set up as custom terrain types
+        for (int i = 0; i < CUSTOM_TERRAIN_COUNT; i++) {
+            if (Terrain.isCustomMaterialConfigured(i) && (customMaterialButtons[i] == null)) {
+                addButtonForNewCustomTerrain(i, Terrain.getCustomMaterial(i), false);
+            }
+        }
+    }
+
+    private void showNodeGraph() {
+        if ((world == null) || (dimension == null)) {
+            DesktopUtils.beep();
+            return;
+        }
+        cancelPaintSelection();
+        final List<CustomLayer> existingLayers = new ArrayList<>();
+        getCustomLayersByPalette().values().forEach(existingLayers::addAll);
+        final NodeGraphDialog dialog = new NodeGraphDialog(this, dimension, view, selectedColourScheme, view.getViewCentreInWorldCoords(), selectionState.getValue(), existingLayers);
+        dialog.setVisible(true);
+        if (! dialog.isCancelled()) {
+            // Make plant layers created by the graph available for painting by hand too
+            registerGeneratedLayers(dialog.getCreatedLayers());
+            if (threeDeeFrame != null) {
+                threeDeeFrame.refresh(true);
+            }
+        }
+    }
+
+    private void showEdgeBlend() {
+        if ((world == null) || (dimension == null) || (dimension.getTileCount() == 0)) {
+            DesktopUtils.beep();
+            return;
+        }
+        cancelPaintSelection();
+        final EdgeBlendDialog dialog = new EdgeBlendDialog(this, dimension, view, selectedColourScheme, view.getViewCentreInWorldCoords());
+        dialog.setVisible(true);
+        if (! dialog.isCancelled()) {
+            // Tiles may have been added
+            view.refreshTiles();
+            if (threeDeeFrame != null) {
+                threeDeeFrame.refresh(true);
+            }
+        }
+    }
+
     private JMenu createToolsMenu() {
         JMenuItem menuItem = new JMenuItem(strings.getString("respawn.player") + "...");
         menuItem.addActionListener(e -> {
@@ -4273,6 +5474,43 @@ public final class App extends JFrame implements BrushControl,
         menuItem.setMnemonic('r');
         JMenu menu = new JMenu(strings.getString("tools"));
         menu.setMnemonic('t');
+        menu.add(menuItem);
+
+        menuItem = new JMenuItem("Keyboard Shortcuts...");
+        menuItem.setToolTipText("Choose the keyboard shortcut of every command: the menus, the tools, the brush and the map");
+        menuItem.addActionListener(e -> new KeyBindingsDialog(this).setVisible(true));
+        menu.add(menuItem);
+
+        // Repair holes in seas and lakes: land lowered under the water next to it without being flooded, which comes
+        // out in Minecraft as a dry hole with walls of water around it
+        menuItem = new JMenuItem("Fill Holes in the Water");
+        menuItem.setToolTipText("Let the water (and lava) flow into all the dry land lower than the water next to it, as it would in Minecraft: no more dry holes with walls of water around them");
+        menuItem.addActionListener(e -> {
+            if (dimension == null) {
+                DesktopUtils.beep();
+                return;
+            }
+            final Dimension target = dimension;
+            target.setEventsInhibited(true);
+            final int filled;
+            try {
+                filled = ProgressDialog.executeTask(this, new ProgressTask<Integer>() {
+                    @Override
+                    public String getName() {
+                        return "Filling holes in the water";
+                    }
+
+                    @Override
+                    public Integer execute(ProgressReceiver progressReceiver) throws OperationCancelled {
+                        return org.pepsoft.worldpainter.operations.WaterSettling.settleEverywhere(target, progressReceiver);
+                    }
+                }, NOT_CANCELABLE);
+            } finally {
+                target.setEventsInhibited(false);
+            }
+            target.armSavePoint();
+            showMessageDialog(this, (filled == 0) ? "There were no holes in the water." : String.format("Filled %,d columns with water or lava. Undo to take it back.", filled), "Fill Holes in the Water", INFORMATION_MESSAGE);
+        });
         menu.add(menuItem);
 
         menuItem = new JMenuItem(strings.getString("open.custom.brushes.folder"));
@@ -4586,8 +5824,38 @@ public final class App extends JFrame implements BrushControl,
 //        }
 //    }
 
-    private JToolBar createToolBar() {
-        JToolBar toolBar = new JToolBar();
+    /**
+     * Create the header of the window: the tool bar on the left, the name of the world in the centre and the zoom and
+     * theme controls on the right. On macOS with a modern theme the header doubles as the title bar.
+     */
+    private JComponent createToolBar() {
+        // Modern vector icons for the actions (also used in the menus)
+        setActionIcon(ACTION_NEW_WORLD, "file-plus");
+        setActionIcon(ACTION_OPEN_WORLD, "folder-open");
+        setActionIcon(ACTION_SAVE_WORLD, "save");
+        setActionIcon(ACTION_EXPORT_WORLD, "package");
+        setActionIcon(ACTION_UNDO, "undo-2");
+        setActionIcon(ACTION_REDO, "redo-2");
+        setActionIcon(ACTION_ZOOM_OUT, "minus");
+        setActionIcon(ACTION_ZOOM_RESET, "scan-search");
+        setActionIcon(ACTION_ZOOM_IN, "plus");
+        setActionIcon(ACTION_DIMENSION_PROPERTIES, "sliders-horizontal");
+        setActionIcon(ACTION_CHANGE_HEIGHT, "arrow-up-down");
+        setActionIcon(ACTION_ROTATE_WORLD, "rotate-cw");
+        setActionIcon(ACTION_SHIFT_WORLD, "move");
+        setActionIcon(ACTION_SCALE_WORLD, "expand");
+        setActionIcon(ACTION_EDIT_TILES, "layout-grid");
+        setActionIcon(ACTION_MOVE_TO_SPAWN, "flag");
+        setActionIcon(ACTION_MOVE_TO_ORIGIN, "locate-fixed");
+        setActionIcon(ACTION_GRID, "grid-3x3");
+        setActionIcon(ACTION_CONTOURS, "chart-spline");
+        setActionIcon(ACTION_OVERLAYS, "image");
+        setActionIcon(ACTION_VIEW_DISTANCE, "circle-dashed");
+        setActionIcon(ACTION_WALKING_DISTANCE, "footprints");
+        setActionIcon(ACTION_ROTATE_LIGHT_LEFT, "sunrise");
+        setActionIcon(ACTION_ROTATE_LIGHT_RIGHT, "sunset");
+
+        final JToolBar toolBar = createHeaderToolBar();
         toolBar.add(ACTION_NEW_WORLD);
         toolBar.add(ACTION_OPEN_WORLD);
         toolBar.add(ACTION_SAVE_WORLD);
@@ -4595,10 +5863,6 @@ public final class App extends JFrame implements BrushControl,
         toolBar.addSeparator();
         toolBar.add(ACTION_UNDO);
         toolBar.add(ACTION_REDO);
-        toolBar.addSeparator();
-        toolBar.add(ACTION_ZOOM_OUT);
-        toolBar.add(ACTION_ZOOM_RESET);
-        toolBar.add(ACTION_ZOOM_IN);
         toolBar.addSeparator();
         toolBar.add(ACTION_DIMENSION_PROPERTIES);
         if (! Configuration.getInstance().isEasyMode()) {
@@ -4631,9 +5895,225 @@ public final class App extends JFrame implements BrushControl,
         toolBar.add(ACTION_ROTATE_LIGHT_RIGHT);
 //        toolBar.add(Box.createHorizontalGlue());
 //        toolBar.add(ACTION_SHOW_HELP_PICKER);
+
+        // The theme control on the right (the zoom is at the bottom of the map, since it is the map's)
+        final JToolBar rightToolBar = createHeaderToolBar();
+        if (ThemeUtils.isModernTheme()) {
+            rightToolBar.addSeparator();
+            themeToggleButton = new JButton();
+            themeToggleButton.addActionListener(e -> toggleTheme());
+            updateThemeToggleButton();
+            rightToolBar.add(themeToggleButton);
+        }
+
+        headerTitleLabel = new JLabel("WorldPainter", SwingConstants.CENTER);
+        headerTitleLabel.putClientProperty("FlatLaf.styleClass", "semibold");
+
+        final JPanel west = new JPanel(new BorderLayout());
+        west.setOpaque(false);
+        if (fullWindowContent) {
+            // Leave room for the macOS window buttons
+            final JPanel placeholder = new JPanel();
+            placeholder.setOpaque(false);
+            placeholder.putClientProperty(FlatClientProperties.FULL_WINDOW_CONTENT_BUTTONS_PLACEHOLDER, "mac");
+            west.add(placeholder, BorderLayout.WEST);
+        }
+        west.add(toolBar, BorderLayout.CENTER);
+        final JPanel header = new JPanel(new BorderLayout(12, 0));
+        header.setBorder(new HairlineBorder(false, false, true, false, new Insets(4, 8, 4, 8)));
+        header.add(west, BorderLayout.WEST);
+        header.add(headerTitleLabel, BorderLayout.CENTER);
+        header.add(rightToolBar, BorderLayout.EAST);
+
+        // Below it, as in Blender, the tabs of the workspaces: arrangements of the areas for different kinds of work
+        final JPanel workspaceBar = new JPanel(new BorderLayout());
+        workspaceBar.setBorder(new HairlineBorder(false, false, true, false, new Insets(3, 6, 3, 6)));
+        workspaceBar.add(areaManager.createWorkspaceTabs(), BorderLayout.WEST);
+        final JLabel workspaceHint = new JLabel("Ctrl+Space maximises the area under the mouse \u00b7 drag from a corner of an area to split it");
+        workspaceHint.putClientProperty("FlatLaf.style", "font: -1; foreground: $WorldPainter.mutedForeground");
+        workspaceBar.add(workspaceHint, BorderLayout.EAST);
+        final JPanel top = new JPanel(new BorderLayout());
+        top.add(header, BorderLayout.NORTH);
+        top.add(workspaceBar, BorderLayout.SOUTH);
+        return top;
+    }
+
+    /**
+     * While a modal dialog is open all the menus are disabled (on macOS they show greyed out in the menu bar at the top
+     * of the screen). Such a dialog can end up hidden behind the main window, for instance after switching to another
+     * application, which leaves the menus unusable for no visible reason. So bring it back to the front whenever the
+     * main window is activated.
+     */
+    private void bringModalDialogsToFront() {
+        for (Window window: getOwnedWindows()) {
+            if ((window instanceof Dialog) && ((Dialog) window).isModal() && window.isShowing()) {
+                window.toFront();
+                window.requestFocus();
+            }
+        }
+    }
+
+    private static JToolBar createHeaderToolBar() {
+        final JToolBar toolBar = new JToolBar();
+        toolBar.setFloatable(false);
+        toolBar.setBorder(null);
+        toolBar.setOpaque(false);
         return toolBar;
     }
-    
+
+    private static void setActionIcon(Action action, String iconName) {
+        // The original icon of WorldPainter, if the action has one, in the Classic theme
+        final Object original = action.getValue(Action.SMALL_ICON);
+        final Icon icon = org.pepsoft.worldpainter.design.ModernIcons.themed((original instanceof Icon) ? (Icon) original : null, Icons.get(iconName, 18));
+        action.putValue(Action.SMALL_ICON, icon);
+        action.putValue(Action.LARGE_ICON_KEY, icon);
+    }
+
+    private void updateThemeToggleButton() {
+        final boolean dark = ThemeUtils.isDarkTheme();
+        themeToggleButton.setIcon(Icons.get(dark ? "sun" : "moon", 18));
+        themeToggleButton.setToolTipText(dark ? "<html><b>Light theme</b><br>Switch to the light theme</html>" : "<html><b>Dark theme</b><br>Switch to the dark theme</html>");
+    }
+
+    /**
+     * Switch between the light and dark variants of the theme, and remember the choice.
+     */
+    private void toggleTheme() {
+        Configuration.getInstance().setLookAndFeel(ThemeUtils.switchAppearance(! ThemeUtils.isDarkTheme()));
+    }
+
+    /**
+     * Bring what the theme does not update by itself up to date after the theme has been switched, whether with the
+     * button in the toolbar or in the preferences.
+     */
+    /**
+     * Make every command a keyboard shortcut can be given to: the items of the menus, the keys of the brush and the
+     * map, the tools, and a few commands which have no shortcut by default. The user can change them in
+     * Keyboard Shortcuts.
+     */
+    private void registerKeyBindings() {
+        final KeyBindings bindings = KeyBindings.getInstance();
+        final JRootPane rootPane = getRootPane();
+        // The items of the menus
+        final JMenuBar menuBar = getJMenuBar();
+        if (menuBar != null) {
+            for (int i = 0; i < menuBar.getMenuCount(); i++) {
+                final JMenu menu = menuBar.getMenu(i);
+                if (menu != null) {
+                    registerMenuItems(bindings, menu, menu.getText());
+                }
+            }
+        }
+        // The keys of the brush and the map
+        final Map<String, String> names = new LinkedHashMap<>();
+        names.put(ACTION_NAME_INCREASE_RADIUS, "Make the brush larger");
+        names.put(ACTION_NAME_DECREASE_RADIUS, "Make the brush smaller");
+        names.put(ACTION_NAME_INCREASE_RADIUS_BY_ONE, "Make the brush one block larger");
+        names.put(ACTION_NAME_DECREASE_RADIUS_BY_ONE, "Make the brush one block smaller");
+        names.put(ACTION_ROTATE_BRUSH_LEFT.getName(), "Turn the brush left");
+        names.put(ACTION_ROTATE_BRUSH_RIGHT.getName(), "Turn the brush right");
+        names.put(ACTION_ROTATE_BRUSH_RESET.getName(), "Turn the brush back straight");
+        names.put(ACTION_ROTATE_BRUSH_RIGHT_30_DEGREES.getName(), "Turn the brush 30° right");
+        names.put(ACTION_ROTATE_BRUSH_RIGHT_45_DEGREES.getName(), "Turn the brush 45° right");
+        names.put(ACTION_ROTATE_BRUSH_RIGHT_90_DEGREES.getName(), "Turn the brush 90° right");
+        names.put("rotateLightLeft", "Turn the light of the map left");
+        names.put("rotateLightRight", "Turn the light of the map right");
+        for (int percentage = 10; percentage <= 100; percentage += 10) {
+            names.put("intensity" + percentage, "Brush intensity " + percentage + "%");
+        }
+        names.put(ACTION_NAME_REDO, "Redo");
+        names.put(ACTION_NAME_ZOOM_IN, "Zoom in");
+        names.put(ACTION_NAME_ZOOM_OUT, "Zoom out");
+        names.put(ACTION_ZOOM_RESET.getName(), "Zoom to 100%");
+        names.put(ACTION_ESCAPE.getName(), "Cancel (the selection being drawn, the tool…)");
+        bindings.adopt(rootPane.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT), rootPane.getActionMap(), names, "Brush and map");
+        // The tools: Alt and their letter by default, those without a letter without a shortcut
+        for (Object[] tool: toolButtons) {
+            final Operation operation = (Operation) tool[0];
+            final AbstractButton button = (AbstractButton) tool[1];
+            final char mnemonic = (Character) tool[2];
+            final KeyStroke[] defaults = (mnemonic != 0) ? new KeyStroke[] {getKeyStroke(Character.toUpperCase(mnemonic), ALT_DOWN_MASK)} : new KeyStroke[0];
+            bindings.register("tool." + operation.getClass().getSimpleName() + "." + operation.getName(), operation.getName(), "Painting and sculpting tools", KeyBindings.action(operation.getName(), button::doClick), defaults);
+            // (The shortcut does it now, so that it can be changed)
+            button.setMnemonic(0);
+        }
+        // Commands without a shortcut by default
+        for (TileRenderer.ViewMode mode: TileRenderer.ViewMode.values()) {
+            bindings.register("map.viewMode." + mode.name(), "Show " + mode.getDisplayName() + " on the map", "Map", KeyBindings.action(mode.getDisplayName(), () -> view.setViewMode(mode)));
+        }
+        bindings.register("page.composition", "Show the Composition page", "Map", KeyBindings.action("Composition", () -> areaManager.showPage(PAGE_COMPOSITION)));
+        bindings.register("page.3d", "Show the 3D view", "Map", KeyBindings.action("3D View", () -> areaManager.showPage(PAGE_3D)));
+        bindings.register("page.map", "Show the map", "Map", KeyBindings.action("Map", () -> areaManager.showPage(PAGE_MAP)));
+        bindings.install(rootPane);
+    }
+
+    private static void registerMenuItems(KeyBindings bindings, JMenu menu, String category) {
+        for (int i = 0; i < menu.getItemCount(); i++) {
+            final JMenuItem item = menu.getItem(i);
+            if (item == null) {
+                continue;
+            } else if (item instanceof JMenu) {
+                registerMenuItems(bindings, (JMenu) item, category);
+                continue;
+            } else if ((item.getText() == null) || item.getText().trim().isEmpty()) {
+                continue;
+            }
+            final String name = item.getText().replace("...", "").replace("…", "").trim();
+            final Action action = item.getAction();
+            if (action != null) {
+                final Object accelerator = action.getValue(Action.ACCELERATOR_KEY);
+                final String id = "menu." + ((action instanceof org.pepsoft.util.swing.BetterAction) ? ((org.pepsoft.util.swing.BetterAction) action).getName() : (category + "." + name));
+                bindings.register(id, name, category, action, (accelerator instanceof KeyStroke) ? new KeyStroke[] {(KeyStroke) accelerator} : new KeyStroke[0]).inMenu();
+            } else {
+                // An item which does something itself: a command which clicks it, whose shortcut the item shows
+                final KeyStroke accelerator = item.getAccelerator();
+                final Action click = KeyBindings.action(name, item::doClick);
+                click.putValue(Action.ACCELERATOR_KEY, accelerator);
+                click.addPropertyChangeListener(event -> {
+                    if (Action.ACCELERATOR_KEY.equals(event.getPropertyName())) {
+                        item.setAccelerator((KeyStroke) event.getNewValue());
+                    }
+                });
+                bindings.register("menu." + category + "." + name, name, category, click, (accelerator != null) ? new KeyStroke[] {accelerator} : new KeyStroke[0]).inMenu();
+            }
+        }
+    }
+
+    /**
+     * Bring a component which was not on screen when the theme was switched (and so still has the colours of the old
+     * theme: dark on light, or light on dark) up to date with the current theme.
+     */
+    private static void withCurrentTheme(JComponent component) {
+        if (component.getClientProperty(KEY_LOOK_AND_FEEL) != UIManager.getLookAndFeel()) {
+            SwingUtilities.updateComponentTreeUI(component);
+            component.putClientProperty(KEY_LOOK_AND_FEEL, UIManager.getLookAndFeel());
+        }
+    }
+
+    private void themeChanged() {
+        if (themeToggleButton != null) {
+            updateThemeToggleButton();
+        }
+        applyCanvasStyle();
+        if (dimension != null) {
+            view.refreshTiles();
+        }
+    }
+
+    /**
+     * Give the canvas around the map the background of the theme, with a fixed grid of dots, unless the user has
+     * configured a custom background colour or image.
+     */
+    private void applyCanvasStyle() {
+        final Configuration config = Configuration.getInstance();
+        if (ThemeUtils.isModernTheme() && (config.getBackgroundColour() == -1) && (config.getBackgroundImage() == null)) {
+            VoidRenderer.setColour(ThemeUtils.getCanvasBackground().getRGB() & 0xffffff);
+            view.setBackground(ThemeUtils.getCanvasBackground());
+            view.setBackgroundImageMode(TiledImageViewer.BackgroundImageMode.REPEAT);
+            view.setBackgroundImage(ThemeUtils.createCanvasDotPattern());
+        }
+    }
+
     private void addStatisticsTo(MenuElement menuElement, @NonNls final String key, final EventLogger eventLogger) {
         if ((menuElement instanceof JMenuItem) && (! (menuElement instanceof JMenu))) {
             JMenuItem menuItem = (JMenuItem) menuElement;
@@ -4814,30 +6294,13 @@ public final class App extends JFrame implements BrushControl,
     }
     
     private void fixLabelSizes() {
-        locationLabel.setMinimumSize(locationLabel.getSize());
-        locationLabel.setPreferredSize(locationLabel.getSize());
-        locationLabel.setMaximumSize(locationLabel.getSize());
-        heightLabel.setMinimumSize(heightLabel.getSize());
-        heightLabel.setPreferredSize(heightLabel.getSize());
-        heightLabel.setMaximumSize(heightLabel.getSize());
-        slopeLabel.setMinimumSize(slopeLabel.getSize());
-        slopeLabel.setPreferredSize(slopeLabel.getSize());
-        slopeLabel.setMaximumSize(slopeLabel.getSize());
-        materialLabel.setMinimumSize(materialLabel.getSize());
-        materialLabel.setPreferredSize(materialLabel.getSize());
-        materialLabel.setMaximumSize(materialLabel.getSize());
-        waterLabel.setMinimumSize(waterLabel.getSize());
-        waterLabel.setPreferredSize(waterLabel.getSize());
-        waterLabel.setMaximumSize(waterLabel.getSize());
-        biomeLabel.setMinimumSize(biomeLabel.getSize());
-        biomeLabel.setPreferredSize(biomeLabel.getSize());
-        biomeLabel.setMaximumSize(biomeLabel.getSize());
-        radiusLabel.setMinimumSize(radiusLabel.getSize());
-        radiusLabel.setPreferredSize(radiusLabel.getSize());
-        radiusLabel.setMaximumSize(radiusLabel.getSize());
-        zoomLabel.setMinimumSize(zoomLabel.getSize());
-        zoomLabel.setPreferredSize(zoomLabel.getSize());
-        zoomLabel.setMaximumSize(zoomLabel.getSize());
+        // Fix the sizes to those of the longest texts they were created with, so that the labels do not move about
+        for (JLabel label: new JLabel[] {locationLabel, heightLabel, slopeLabel, materialLabel, waterLabel, biomeLabel, radiusLabel, zoomLabel}) {
+            final java.awt.Dimension size = label.getPreferredSize();
+            label.setMinimumSize(size);
+            label.setPreferredSize(size);
+            label.setMaximumSize(size);
+        }
 
         locationLabel.setText(strings.getString("location-"));
         heightLabel.setText(" ");
@@ -4853,27 +6316,130 @@ public final class App extends JFrame implements BrushControl,
         return createButtonForOperation(operation, (char) 0);
     }
 
+    /**
+     * The name of the modern icon to use for a built-in operation, or {@code null} to use the operation's own icon.
+     */
+    /**
+     * The animation which shows what a tool does, for its tooltip card, or {@code null} if there is none.
+     */
+    private static org.pepsoft.worldpainter.help.ToolDemo toolDemoFor(Operation operation) {
+        switch (operation.getClass().getSimpleName()) {
+            case "SprayPaint": return org.pepsoft.worldpainter.help.ToolDemo.SPRAY;
+            case "Pencil": return org.pepsoft.worldpainter.help.ToolDemo.PENCIL;
+            case "Fill": return org.pepsoft.worldpainter.help.ToolDemo.FILL;
+            case "Text": return org.pepsoft.worldpainter.help.ToolDemo.TEXT;
+            case "Flood": return operation.getName().toLowerCase().contains("lava") ? org.pepsoft.worldpainter.help.ToolDemo.FLOOD_LAVA : org.pepsoft.worldpainter.help.ToolDemo.FLOOD_WATER;
+            case "Sponge": return org.pepsoft.worldpainter.help.ToolDemo.SPONGE;
+            case "Height": return org.pepsoft.worldpainter.help.ToolDemo.RAISE;
+            case "Flatten": return org.pepsoft.worldpainter.help.ToolDemo.FLATTEN;
+            case "Smooth": return org.pepsoft.worldpainter.help.ToolDemo.SMOOTH;
+            case "SmoothHalfBlocks": return org.pepsoft.worldpainter.help.ToolDemo.SMOOTH;
+            case "RaiseMountain": return org.pepsoft.worldpainter.help.ToolDemo.MOUNTAIN;
+            case "SetSpawnPoint": return org.pepsoft.worldpainter.help.ToolDemo.SPAWN;
+            case "RaiseRotatedPyramid": return org.pepsoft.worldpainter.help.ToolDemo.ROTATED_PYRAMID;
+            case "RaisePyramid": return org.pepsoft.worldpainter.help.ToolDemo.PYRAMID;
+            case "CopySelectionOperation": return org.pepsoft.worldpainter.help.ToolDemo.COPY;
+            case "EditSelectionOperation": return org.pepsoft.worldpainter.help.ToolDemo.SELECT_BRUSH;
+            case "RectangleSelectionOperation": return org.pepsoft.worldpainter.help.ToolDemo.SELECT;
+            case "PathTool": return org.pepsoft.worldpainter.help.ToolDemo.PATH;
+            default: return null;
+        }
+    }
+
+    private static String modernIconFor(Operation operation) {
+        switch (operation.getClass().getSimpleName()) {
+            case "SprayPaint": return "spray-can";
+            case "Pencil": return "pencil";
+            case "Fill": return "paint-bucket";
+            case "Text": return "type";
+            case "Flood": return operation.getName().toLowerCase().contains("lava") ? "flame" : "droplets";
+            case "Sponge": return "droplet-off";
+            case "Height": return "chevrons-up-down";
+            case "Flatten": return "equal";
+            case "Smooth": return "waves";
+            case "SmoothHalfBlocks": return "stairs-half";
+            case "RaiseMountain": return "mountain-snow";
+            case "SetSpawnPoint": return "flag";
+            case "RaiseRotatedPyramid": return "diamond";
+            case "RaisePyramid": return "triangle";
+            case "CopySelectionOperation": return "copy";
+            case "EditSelectionOperation": return "square-dashed-mouse-pointer";
+            case "RectangleSelectionOperation": return "square-dashed";
+            case "Erode": return "wind";
+            case "PathTool": return "route";
+            default: return null;
+        }
+    }
+
+    /**
+     * The name of the modern icon to use for a built-in layer, or {@code null} to use the layer's own icon.
+     */
+    private static String modernIconFor(Layer layer) {
+        if (layer instanceof CustomLayer) {
+            return null;
+        }
+        switch (layer.getName()) {
+            case "Water/Lava": return "droplets";
+            case "Frost": return "snowflake";
+            case "Half Blocks": return "stairs-half";
+            case "Caves": return "pickaxe";
+            case "Caverns": return "drill";
+            case "Chasms": return "chevrons-down";
+            case "Deciduous": return "tree-deciduous";
+            case "Pine": return "tree-pine";
+            case "Swamp": return "leaf";
+            case "Jungle": return "tree-palm";
+            case "Void": return "circle-off";
+            case "Resources": return "gem";
+            case "Populate": return "sprout";
+            case "Read Only": return "lock";
+            default: return null;
+        }
+    }
+
+    /**
+     * Give a button the look of a tool in a modern tool palette: square, borderless, highlighted when selected.
+     */
+    private static void styleToolButton(AbstractButton button) {
+        button.putClientProperty(FlatClientProperties.BUTTON_TYPE, FlatClientProperties.BUTTON_TYPE_TOOLBAR_BUTTON);
+        button.setMargin(new Insets(6, 6, 6, 6));
+        button.setFocusable(false);
+    }
+
+    /**
+     * Create a tooltip with a bold title, an optional explanation and an optional keyboard shortcut.
+     */
+    public static String richToolTip(String title, String description, String shortcut) {
+        final StringBuilder sb = new StringBuilder("<html><b>").append(title).append("</b>");
+        if (shortcut != null) {
+            sb.append("&nbsp;&nbsp;<font color=\"#a1a1aa\">").append(shortcut).append("</font>");
+        }
+        if ((description != null) && (! description.equalsIgnoreCase(title))) {
+            sb.append("<br><div style=\"width: 220px\">").append(description).append("</div>");
+        }
+        return sb.append("</html>").toString();
+    }
+
     private AbstractButton createButtonForOperation(final Operation operation, char mnemonic) {
         BufferedImage icon = operation.getIcon();
-        AbstractButton button = (operation instanceof GlobalOperation) ? new JButton() : new JToggleButton();
+        AbstractButton button = (operation instanceof GlobalOperation) ? org.pepsoft.worldpainter.help.ToolCard.button() : org.pepsoft.worldpainter.help.ToolCard.toggleButton();
         if (operation instanceof SetSpawnPoint) {
             setSpawnPointToggleButton = (JToggleButton) button;
         }
         button.setMargin(App.BUTTON_INSETS);
-        if (icon != null) {
-            button.setIcon(new ImageIcon(icon));
+        final String modernIcon = modernIconFor(operation);
+        // The line icon in the Modern and Glass themes, the original icon of WorldPainter in the Classic theme
+        final Icon themedIcon = org.pepsoft.worldpainter.design.ModernIcons.themed((icon != null) ? new ImageIcon(icon) : null, (modernIcon != null) ? Icons.get(modernIcon, 18) : null);
+        if (themedIcon != null) {
+            button.setIcon(themedIcon);
         }
-        final StringBuilder tooltip = new StringBuilder();
-        tooltip.append(operation.getName());
-        final String description = operation.getDescription();
-        if ((description != null) && (! operation.getName().equalsIgnoreCase(description))) {
-            tooltip.append(": ").append(description);
-        }
+        styleToolButton(button);
         if (mnemonic != 0) {
             button.setMnemonic(mnemonic);
-            tooltip.append(" (Alt+").append(mnemonic).append(')');
         }
-        button.setToolTipText(tooltip.toString());
+        toolButtons.add(new Object[] {operation, button, mnemonic});
+        button.setToolTipText(richToolTip(operation.getName(), operation.getDescription(), (mnemonic != 0) ? ("Alt+" + Character.toUpperCase(mnemonic)) : null));
+        org.pepsoft.worldpainter.help.ToolCard.install(button, org.pepsoft.worldpainter.help.ToolCards.forTool(operation.getClass().getSimpleName(), operation.getName(), operation.getDescription(), (mnemonic != 0) ? ("Alt+" + Character.toUpperCase(mnemonic)) : null, toolDemoFor(operation)));
         if (operation instanceof GlobalOperation) {
             button.addActionListener(event ->  {
                 cancelPaintSelection();
@@ -4908,10 +6474,12 @@ public final class App extends JFrame implements BrushControl,
                         logger.error("Property veto exception while deactivating operation " + operation, e);
                     }
                     activeOperation = null;
-                    if (toolSettingsPanel.getComponentCount() > 0) {
-                        toolSettingsPanel.removeAll();
-                        refreshOptionsPanel = true;
-                    }
+                    toolSettingsPanel.removeAll();
+                    toolSettingsEmptyState.setTitle("No tool chosen");
+                    toolSettingsEmptyState.setText("Choose a tool in the Tools panel to see its settings here");
+                    withCurrentTheme(toolSettingsEmptyState);
+                    toolSettingsPanel.add(toolSettingsEmptyState, BorderLayout.CENTER);
+                    refreshOptionsPanel = true;
                 } else {
                     mapSelectionController.cancelPaintSelection(true, false);
                     if (operation instanceof PaintOperation) {
@@ -4929,13 +6497,6 @@ public final class App extends JFrame implements BrushControl,
                                     view.setBrushRotation(brushRotation);
                                 }
                             }
-                            levelSlider.setValue((int) (level * 100));
-                            brushRotationSlider.setValue(brushRotation);
-                            if (filter instanceof DefaultFilter) {
-                                brushOptions.setFilter((DefaultFilter) filter);
-                            } else {
-                                brushOptions.setFilter(null);
-                            }
                         } finally {
                             programmaticChange = false;
                         }
@@ -4944,23 +6505,16 @@ public final class App extends JFrame implements BrushControl,
                         programmaticChange = true;
                         try {
                             if (operation instanceof MouseOrTabletOperation) {
-                                ((MouseOrTabletOperation) operation).setLevel(toolLevel);
+                                ((MouseOrTabletOperation) operation).setLevel(level);
                                 if (operation instanceof FilteredOperation) {
-                                    ((FilteredOperation) operation).setFilter(toolFilter);
+                                    ((FilteredOperation) operation).setFilter(filter);
                                 }
                                 if (operation instanceof BrushOperation) {
-                                    ((BrushOperation) operation).setBrush(toolBrushRotation == 0 ? toolBrush : RotatedBrush.rotate(toolBrush, toolBrushRotation));
+                                    ((BrushOperation) operation).setBrush(brushRotation == 0 ? toolBrush : RotatedBrush.rotate(toolBrush, brushRotation));
                                     selectBrushButton(toolBrush);
                                     view.setBrushShape(toolBrush.getBrushShape());
-                                    view.setBrushRotation(toolBrushRotation);
+                                    view.setBrushRotation(brushRotation);
                                 }
-                            }
-                            levelSlider.setValue((int) (toolLevel * 100));
-                            brushRotationSlider.setValue(toolBrushRotation);
-                            if (toolFilter instanceof DefaultFilter) {
-                                brushOptions.setFilter((DefaultFilter) toolFilter);
-                            } else {
-                                brushOptions.setFilter(null);
                             }
                         } finally {
                             programmaticChange = false;
@@ -4974,6 +6528,10 @@ public final class App extends JFrame implements BrushControl,
                     activeOperation = operation;
                     updateLayerVisibility();
                     updateBrushRotation();
+                    if ((operationsView != null) && (operationsView != view)) {
+                        // The mouse is in another view of the map
+                        operation.setView(operationsView);
+                    }
                     try {
                         operation.setActive(true);
                     } catch (PropertyVetoException e) {
@@ -4994,10 +6552,19 @@ public final class App extends JFrame implements BrushControl,
                         }
                     }
                     JPanel optionsPanel = operation.getOptionsPanel();
+                    toolSettingsPanel.removeAll();
                     if (optionsPanel != null) {
+                        // An options panel which was not on screen when the theme was switched still has the colours
+                        // of the old one (dark on light, or light on dark): bring it up to date first
+                        withCurrentTheme(optionsPanel);
                         toolSettingsPanel.add(optionsPanel, BorderLayout.CENTER);
-                        refreshOptionsPanel = true;
+                    } else {
+                        toolSettingsEmptyState.setTitle(operation.getName());
+                        toolSettingsEmptyState.setText("This tool has no settings of its own");
+                        withCurrentTheme(toolSettingsEmptyState);
+                        toolSettingsPanel.add(toolSettingsEmptyState, BorderLayout.CENTER);
                     }
+                    refreshOptionsPanel = true;
                 }
                 if (refreshOptionsPanel) {
                     toolSettingsPanel.revalidate();
@@ -5034,12 +6601,18 @@ public final class App extends JFrame implements BrushControl,
 
     private List<Component> createLayerButton(final Layer layer, final char mnemonic, final boolean createSoloCheckbox, final boolean createButton) {
         if (createButton) {
-            final JToggleButton button = new JToggleButton();
-            button.setMargin(new Insets(2, 2, 2, 2));
-            if (layer.getIcon() != null) {
-                button.setIcon(new ImageIcon(layer.getIcon()));
+            final JToggleButton button = org.pepsoft.worldpainter.help.ToolCard.toggleButton();
+            if (layer instanceof org.pepsoft.worldpainter.layers.plants.PlantLayer) {
+                // Show which plants the layer places, and how often
+                org.pepsoft.worldpainter.help.ToolCard.install(button, () -> org.pepsoft.worldpainter.help.CompositionCards.forPlants(layer.getName(), layer.getDescription(), (org.pepsoft.worldpainter.layers.plants.PlantLayer) layer, selectedColourScheme));
             }
-            button.setToolTipText(layer.getName() + ": " + layer.getDescription());
+            button.setMargin(new Insets(2, 2, 2, 2));
+            final String modernIcon = modernIconFor(layer);
+            final Icon themedIcon = org.pepsoft.worldpainter.design.ModernIcons.themed((layer.getIcon() != null) ? new ImageIcon(layer.getIcon()) : null, (modernIcon != null) ? Icons.get(modernIcon, 16) : null);
+            if (themedIcon != null) {
+                button.setIcon(themedIcon);
+            }
+            button.setToolTipText(richToolTip(layer.getName(), layer.getDescription(), null));
             // TODO: make this work again, but with Ctrl + Alt or something
 //            if (mnemonic != 0) {
 //                button.setMnemonic(mnemonic);
@@ -5059,7 +6632,8 @@ public final class App extends JFrame implements BrushControl,
             button.putClientProperty(KEY_PAINT_ID, createLayerPaintId(layer));
             return createLayerRow(layer, true, createSoloCheckbox, button);
         } else {
-            JLabel label = new JLabel(layer.getName(), new ImageIcon(layer.getIcon()), JLabel.LEADING);
+            final String modernIcon = modernIconFor(layer);
+            JLabel label = new JLabel(layer.getName(), org.pepsoft.worldpainter.design.ModernIcons.themed((layer.getIcon() != null) ? new ImageIcon(layer.getIcon()) : null, (modernIcon != null) ? Icons.get(modernIcon, 16) : null), JLabel.LEADING);
             label.putClientProperty(KEY_HELP_KEY, "Layer/" + layer.getId());
             return createLayerRow(layer, true, createSoloCheckbox, label);
         }
@@ -5071,7 +6645,8 @@ public final class App extends JFrame implements BrushControl,
         final JCheckBox checkBox;
         if (createShowCheckbox) {
             checkBox = new JCheckBox();
-            checkBox.setToolTipText(strings.getString("whether.or.not.to.display.this.layer"));
+            styleIconToggle(checkBox, Icons.muted("eye-off", 16), Icons.get("eye", 16));
+            checkBox.setToolTipText(richToolTip("Visibility", "Show or hide this layer in the editor (it is exported either way)", null));
             checkBox.setSelected(true);
             checkBox.addChangeListener(e -> {
                 if (checkBox.isSelected()) {
@@ -5090,8 +6665,9 @@ public final class App extends JFrame implements BrushControl,
         final JCheckBox soloCheckBox;
         if (createSoloCheckbox) {
             soloCheckBox = new JCheckBox();
+            styleIconToggle(soloCheckBox, Icons.muted("focus", 16), Icons.accent("focus", 16));
             layerSoloCheckBoxes.put(layer, soloCheckBox);
-            soloCheckBox.setToolTipText("<html>Check to show <em>only</em> this layer (the other layers are still exported)</html>");
+            soloCheckBox.setToolTipText(richToolTip("Solo", "Show <em>only</em> this layer (the other layers are still exported)", null));
             soloCheckBox.addActionListener(new SoloCheckboxHandler(soloCheckBox, layer));
             components.add(soloCheckBox);
         } else {
@@ -5099,18 +6675,55 @@ public final class App extends JFrame implements BrushControl,
             components.add(Box.createGlue());
         }
 
+        if (layerComponent instanceof AbstractButton) {
+            styleRowButton((AbstractButton) layerComponent);
+        } else if (layerComponent instanceof JLabel) {
+            ((JLabel) layerComponent).setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
+            ((JLabel) layerComponent).setIconTextGap(8);
+        }
         components.add(layerComponent);
         layerControls.put(layer, new LayerControls(layer, checkBox, soloCheckBox, layerComponent));
 
         return components;
     }
 
+    /**
+     * Turn a check box into a compact icon toggle, such as the eye of a layer panel.
+     */
+    public static void styleIconToggle(JCheckBox checkBox, Icon offIcon, Icon onIcon) {
+        checkBox.setIcon(offIcon);
+        checkBox.setSelectedIcon(onIcon);
+        checkBox.setRolloverEnabled(true);
+        checkBox.setFocusable(false);
+        checkBox.setBorder(BorderFactory.createEmptyBorder(4, 3, 4, 3));
+    }
+
+    /**
+     * Give a layer button the look of a row in a layer panel: full width, borderless, highlighted when selected.
+     */
+    public static void styleRowButton(AbstractButton button) {
+        button.putClientProperty(FlatClientProperties.BUTTON_TYPE, FlatClientProperties.BUTTON_TYPE_TOOLBAR_BUTTON);
+        button.setHorizontalAlignment(SwingConstants.LEADING);
+        button.setIconTextGap(8);
+        button.setMargin(new Insets(5, 8, 5, 8));
+        button.setFocusable(false);
+    }
+
     private JToggleButton createTerrainButton(final Terrain terrain) {
-        final JToggleButton button = new JToggleButton();
+        final JToggleButton button = org.pepsoft.worldpainter.help.ToolCard.toggleButton();
+        if (terrain.isCustom()) {
+            // Show what the mix is made of
+            org.pepsoft.worldpainter.help.ToolCard.install(button, () -> Terrain.isCustomMaterialConfigured(terrain.getCustomTerrainIndex())
+                    ? org.pepsoft.worldpainter.help.CompositionCards.forMaterial(Terrain.getCustomMaterial(terrain.getCustomTerrainIndex()).getName(), "A custom terrain type, mixed from these blocks.", Terrain.getCustomMaterial(terrain.getCustomTerrainIndex()), selectedColourScheme).action("Click", "Select it, then paint on the map").action("Right-click", "Change it")
+                    : null);
+        } else {
+            // Show what its surface is made of
+            org.pepsoft.worldpainter.help.ToolCard.install(button, () -> org.pepsoft.worldpainter.help.CompositionCards.forTerrain(terrain, (world != null) ? world.getPlatform() : DefaultPlugin.JAVA_ANVIL_1_20_5, selectedColourScheme));
+        }
         button.putClientProperty(KEY_PAINT_ID, createTerrainPaintId(terrain));
         button.setMargin(App.SMALLER_BUTTON_INSETS);
-        button.setIcon(new ImageIcon(terrain.getScaledIcon(18, selectedColourScheme)));
-        button.setToolTipText(terrain.getName() + ": " + terrain.getDescription());
+        button.setIcon(new ImageIcon(terrain.getScaledIcon(22, selectedColourScheme)));
+        button.setToolTipText(richToolTip(terrain.getName(), terrain.getDescription(), null));
         button.addItemListener(event -> {
             if (event.getStateChange() == ItemEvent.SELECTED) {
                 if (terrain.isConfigured()) {
@@ -5232,22 +6845,29 @@ public final class App extends JFrame implements BrushControl,
 
     private JComponent createBrushButton(final Brush brush) {
         final JToggleButton button = new LazyLoadingIconToggleButton((int) (32 * getUIScale()), () -> setBrushThumbnail(brush));
-        button.setMargin(new Insets(2, 2, 2, 2));
-        button.setToolTipText(brush.getName());
+        button.putClientProperty(FlatClientProperties.BUTTON_TYPE, FlatClientProperties.BUTTON_TYPE_TOOLBAR_BUTTON);
+        button.setMargin(new Insets(4, 4, 4, 4));
+        button.setFocusable(false);
+        button.setToolTipText(richToolTip(brush.getName(), "Brush shape; scroll to change the size, Alt+scroll to rotate", null));
+        // A card with the shape of the brush in 3D
+        final org.pepsoft.worldpainter.help.BrushPreview brushPreview = new org.pepsoft.worldpainter.help.BrushPreview(brush);
+        org.pepsoft.worldpainter.help.ToolCard.install(button, org.pepsoft.worldpainter.help.ToolCards.brush(brush.getName(), brushPreview));
+        button.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseEntered(MouseEvent e) {
+                // Have the preview ready by the time the card appears
+                brushPreview.prepare();
+            }
+        });
         button.addItemListener(e -> {
             if (! programmaticChange) {
                 updateBrushRotation(brush, button);
                 if (e.getStateChange() == ItemEvent.SELECTED) {
-                    int effectiveRotation;
-                    if (activeOperation instanceof PaintOperation) {
-                        App.this.brush = brush;
-                        effectiveRotation = brushRotation;
-                    } else {
-                        toolBrush = brush;
-                        effectiveRotation = toolBrushRotation;
-                    }
+                    // The brush the user picked stays picked, whichever tool they go on to use
+                    App.this.brush = brush;
+                    toolBrush = brush;
                     if (activeOperation instanceof BrushOperation) {
-                        ((BrushOperation) activeOperation).setBrush((effectiveRotation == 0) ? brush : RotatedBrush.rotate(brush, effectiveRotation));
+                        ((BrushOperation) activeOperation).setBrush((brushRotation == 0) ? brush : RotatedBrush.rotate(brush, brushRotation));
                     }
                     view.setBrushShape(brush.getBrushShape());
                 }
@@ -5259,6 +6879,11 @@ public final class App extends JFrame implements BrushControl,
                 closeCallout("callout_2");
             }
         });
+        // Custom brushes can be moved to another group, or removed
+        final File imageFile = imageFileOf(brush);
+        if ((imageFile != null) && imageFile.toPath().startsWith(BrushFolders.getBrushesDir().toPath())) {
+            installBrushDrag(button, imageFile);
+        }
         brushButtonGroup.add(button);
         brushButtons.put(brush, button);
         return button;
@@ -5272,18 +6897,50 @@ public final class App extends JFrame implements BrushControl,
         return thumbnail;
     }
     
+    /**
+     * Render a brush as a small shaded relief, lit from the top left, so that its shape reads as a landform.
+     */
     private Icon createBrushThumbnail(Brush brush, int size) {
         final int radius = size / 2;
         brush.setRadius(radius - 1);
-        final BufferedImage image = GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice().getDefaultConfiguration().createCompatibleImage(size, size, Transparency.TRANSLUCENT);
+        final float[][] strengths = new float[size + 1][size + 1];
         for (int dx = -radius + 1; dx < radius; dx++) {
             for (int dy = -radius + 1; dy < radius; dy++) {
-                final float strength = brush.getFullStrength(dx, dy);
-                final int alpha = round(strength * 255f);
-                image.setRGB(dx + radius - 1, dy + radius - 1, (alpha << 24) | (darkMode ? 0xd0d0d0 : 0x000000));
+                strengths[dx + radius - 1][dy + radius - 1] = brush.getFullStrength(dx, dy);
+            }
+        }
+        final boolean dark = ThemeUtils.isDarkTheme();
+        final int base = dark ? 0xd4d4d8 : 0x71717a;
+        final BufferedImage image = GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice().getDefaultConfiguration().createCompatibleImage(size, size, Transparency.TRANSLUCENT);
+        for (int x = 0; x < size - 1; x++) {
+            for (int y = 0; y < size - 1; y++) {
+                final float strength = strengths[x][y];
+                if (strength <= 0) {
+                    continue;
+                }
+                final float left = (x > 0) ? strengths[x - 1][y] : 0, top = (y > 0) ? strengths[x][y - 1] : 0;
+                final float light = Math.max(-1, Math.min(1, ((strength - left) + (strength - top)) * radius * 0.6f));
+                final float shade = (dark ? 0.85f : 1.0f) + light * 0.35f;
+                final int r = Math.min(255, Math.max(0, Math.round(((base >> 16) & 0xff) * shade + (dark ? 0 : 40 * light))));
+                final int g = Math.min(255, Math.max(0, Math.round(((base >> 8) & 0xff) * shade + (dark ? 0 : 40 * light))));
+                final int b = Math.min(255, Math.max(0, Math.round((base & 0xff) * shade + (dark ? 0 : 40 * light))));
+                final int alpha = Math.min(255, Math.round((0.25f + 0.75f * strength) * 255f));
+                image.setRGB(x, y, (alpha << 24) | (r << 16) | (g << 8) | b);
             }
         }
         return new ImageIcon(image);
+    }
+
+    private static List<Image> loadAppIcons() {
+        final List<Image> icons = new ArrayList<>();
+        for (int size: new int[] {256, 128, 64, 32, 16}) {
+            try (InputStream in = App.class.getResourceAsStream("icons/app-icon-" + size + ".png")) {
+                icons.add(ImageIO.read(in));
+            } catch (IOException e) {
+                throw new RuntimeException("I/O error loading application icon", e);
+            }
+        }
+        return Collections.unmodifiableList(icons);
     }
 
     private static Icon loadScaledIcon(@NonNls String name) {
@@ -5470,7 +7127,7 @@ public final class App extends JFrame implements BrushControl,
             customTerrainPanel.remove(customMaterialButtons[index]);
             customMaterialButtons[index] = null;
             if (Terrain.getConfiguredCustomMaterialCount() == 0) {
-                dockingManager.removeFrame("customTerrain");
+                areaManager.removePage("customTerrain");
                 customTerrainPanel = null;
             } else {
                 customTerrainPanel.validate();
@@ -5495,7 +7152,7 @@ public final class App extends JFrame implements BrushControl,
             while (customTerrainPanel.getComponentCount() > 1) {
                 customTerrainPanel.remove(0);
             }
-            dockingManager.removeFrame("customTerrain");
+            areaManager.removePage("customTerrain");
             customTerrainPanel = null;
         }
     }
@@ -5513,9 +7170,125 @@ public final class App extends JFrame implements BrushControl,
             }
         }
         if (customTerrainsChanged) {
+            applyCustomTerrainOrder();
             customTerrainPanel.validate();
         }
     }
+
+    /**
+     * Let the custom terrain buttons be put in any order, by dragging one onto another: it takes that one's place.
+     */
+    private void installCustomTerrainDrag(JToggleButton button) {
+        final java.awt.event.MouseAdapter handler = new java.awt.event.MouseAdapter() {
+            @Override
+            public void mousePressed(MouseEvent e) {
+                start = SwingUtilities.isLeftMouseButton(e) ? e.getPoint() : null;
+                dragging = false;
+            }
+
+            @Override
+            public void mouseDragged(MouseEvent e) {
+                if ((start != null) && (! dragging) && (start.distance(e.getPoint()) > 6)) {
+                    dragging = true;
+                    button.setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
+                }
+            }
+
+            @Override
+            public void mouseReleased(MouseEvent e) {
+                if (dragging && (customTerrainPanel != null)) {
+                    button.setCursor(Cursor.getDefaultCursor());
+                    final Point point = SwingUtilities.convertPoint(button, e.getPoint(), customTerrainPanel);
+                    final Component target = customTerrainPanel.getComponentAt(point);
+                    if ((target instanceof JToggleButton) && (target != button)) {
+                        moveCustomTerrainButton(button, indexInPanel(target));
+                    }
+                }
+                start = null;
+                dragging = false;
+            }
+
+            private Point start;
+            private boolean dragging;
+        };
+        button.addMouseListener(handler);
+        button.addMouseMotionListener(handler);
+    }
+
+    private int indexInPanel(Component component) {
+        final Component[] components = customTerrainPanel.getComponents();
+        for (int i = 0; i < components.length; i++) {
+            if (components[i] == component) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Move a custom terrain button to another place among them (the button to add one stays last), and remember the
+     * order in the world.
+     */
+    private void moveCustomTerrainButton(JToggleButton button, int newIndex) {
+        if ((customTerrainPanel == null) || (indexInPanel(button) < 0)) {
+            return;
+        }
+        customTerrainPanel.remove(button);
+        final int last = customTerrainPanel.getComponentCount() - 1; // Before the button to add one
+        customTerrainPanel.add(button, Math.max(0, Math.min(last, newIndex)));
+        customTerrainPanel.revalidate();
+        customTerrainPanel.repaint();
+        saveCustomTerrainOrder();
+    }
+
+    private void saveCustomTerrainOrder() {
+        if ((world == null) || (customTerrainPanel == null)) {
+            return;
+        }
+        final StringBuilder order = new StringBuilder();
+        for (Component component: customTerrainPanel.getComponents()) {
+            for (int i = 0; i < CUSTOM_TERRAIN_COUNT; i++) {
+                if (customMaterialButtons[i] == component) {
+                    if (order.length() > 0) {
+                        order.append(',');
+                    }
+                    order.append(i);
+                }
+            }
+        }
+        world.setAttribute(ATTRIBUTE_CUSTOM_TERRAIN_ORDER, order.toString());
+    }
+
+    /**
+     * Put the custom terrain buttons in the order saved with the world, if any; buttons not in it stay after those
+     * which are.
+     */
+    private void applyCustomTerrainOrder() {
+        if ((world == null) || (customTerrainPanel == null)) {
+            return;
+        }
+        final String order = world.getAttribute(ATTRIBUTE_CUSTOM_TERRAIN_ORDER).orElse(null);
+        if ((order == null) || order.isEmpty()) {
+            return;
+        }
+        int position = 0;
+        for (String part: order.split(",")) {
+            try {
+                final int index = Integer.parseInt(part.trim());
+                if ((index >= 0) && (index < CUSTOM_TERRAIN_COUNT) && (customMaterialButtons[index] != null)) {
+                    customTerrainPanel.remove(customMaterialButtons[index]);
+                    customTerrainPanel.add(customMaterialButtons[index], position++);
+                }
+            } catch (NumberFormatException e) {
+                // Ignore
+            }
+        }
+    }
+
+    /**
+     * The order in which the custom terrain buttons are shown: their indices, separated by commas.
+     */
+    private static final org.pepsoft.util.AttributeKey<String> ATTRIBUTE_CUSTOM_TERRAIN_ORDER = new org.pepsoft.util.AttributeKey<>("org.pepsoft.worldpainter.modernised.customTerrainOrder");
 
     private void saveCustomLayers() {
         if (dimension != null) {
@@ -5571,6 +7344,29 @@ public final class App extends JFrame implements BrushControl,
         final List<Integer> allBiomes = getAllBiomes(world.getPlatform(), customBiomeManager);
         final FillDialog dialog = new FillDialog(App.this, dimension, allLayers.toArray(new Layer[allLayers.size()]), selectedColourScheme, allBiomes.toArray(new Integer[allBiomes.size()]), customBiomeManager, view, selectionState);
         dialog.setVisible();
+    }
+
+    /**
+     * Draw the surface of the world as a small picture to save at the start of the file, which the Finder shows
+     * instead of a blank page. May be called on a background thread.
+     *
+     * @param hiddenLayers The layers hidden in the editor, which the picture leaves out too.
+     * @return The picture as a JPEG image, or {@code null} if it could not be made; the world is then saved without it.
+     */
+    private byte[] createThumbnail(Set<Layer> hiddenLayers) {
+        try {
+            final Dimension surface = world.getDimension(NORMAL_DETAIL);
+            if ((surface == null) || (surface.getTileCount() == 0)) {
+                return null;
+            }
+            final long start = System.currentTimeMillis();
+            final byte[] thumbnail = WorldThumbnail.encode(WorldThumbnail.render(surface, selectedColourScheme, customBiomeManager, hiddenLayers));
+            logger.debug("Drawing the thumbnail took {} ms", System.currentTimeMillis() - start);
+            return thumbnail;
+        } catch (RuntimeException | IOException e) {
+            logger.warn("Could not draw the thumbnail of the world; saving it without one", e);
+            return null;
+        }
     }
 
     private void exportImage() {
@@ -6170,7 +7966,7 @@ public final class App extends JFrame implements BrushControl,
             view.setZoom(zoom);
             updateZoomLabel();
 //            view.moveTo(location);
-            if (zoom == 6) {
+            if (zoom >= WorldPainter.MAX_ZOOM) {
                 setEnabled(false);
             }
             ACTION_ZOOM_OUT.setEnabled(true);
@@ -6229,7 +8025,7 @@ public final class App extends JFrame implements BrushControl,
             view.setZoom(zoom);
             updateZoomLabel();
 //            view.moveTo(location);
-            if (zoom == -4) {
+            if (zoom <= WorldPainter.MIN_ZOOM) {
                 setEnabled(false);
             }
             ACTION_ZOOM_IN.setEnabled(true);
@@ -6583,53 +8379,6 @@ public final class App extends JFrame implements BrushControl,
         }
     };
     
-    private final BetterAction ACTION_RESET_DOCKS = new BetterAction("resetDockLayout", "Reset current and default") {
-        @Override
-        protected void performAction(ActionEvent e) {
-            DesktopUtils.beep();
-            if (JOptionPane.showConfirmDialog(App.this, "Are you sure you want to reset the workspace?", "Confirm Workspace Reset", YES_NO_OPTION) == YES_OPTION) {
-                dockingManager.resetToDefault();
-                Configuration config = Configuration.getInstance();
-                config.setDefaultJideLayoutData(null);
-                ACTION_LOAD_LAYOUT.setEnabled(false);
-            }
-        }
-    };
-
-    private final BetterAction ACTION_RESET_ALL_DOCKS = new BetterAction("resetAllDockLayout", "Reset current, default and all saved worlds") {
-        @Override
-        protected void performAction(ActionEvent e) {
-            DesktopUtils.beep();
-            if (JOptionPane.showConfirmDialog(App.this, "Are you sure you want to reset the workspace for all worlds?", "Confirm Workspace Reset", YES_NO_OPTION) == YES_OPTION) {
-                dockingManager.resetToDefault();
-                Configuration config = Configuration.getInstance();
-                config.setDefaultJideLayoutData(null);
-                config.setJideLayoutData(null);
-                ACTION_LOAD_LAYOUT.setEnabled(false);
-            }
-        }
-    };
-
-    private final BetterAction ACTION_LOAD_LAYOUT = new BetterAction("loadDockLayout", "Load workspace layout") {
-        @Override
-        protected void performAction(ActionEvent e) {
-            Configuration config = Configuration.getInstance();
-            if (config.getDefaultJideLayoutData() != null) {
-                dockingManager.loadLayoutFrom(new ByteArrayInputStream(config.getDefaultJideLayoutData()));
-            }
-        }
-    };
-
-    private final BetterAction ACTION_SAVE_LAYOUT = new BetterAction("resetDocks", "Save workspace layout") {
-        @Override
-        protected void performAction(ActionEvent e) {
-            Configuration config = Configuration.getInstance();
-            config.setDefaultJideLayoutData(dockingManager.getLayoutRawData());
-            ACTION_LOAD_LAYOUT.setEnabled(true);
-            showInfo(App.this, "Workspace layout saved", "Workspace layout saved");
-        }
-    };
-
     private final BetterAction ACTION_SWITCH_TO_FROM_CEILING = new BetterAction("switchCeiling", "Switch to/from Ceiling") {
         {
             setAcceleratorKey(getKeyStroke(VK_C, PLATFORM_COMMAND_MASK));
@@ -6708,10 +8457,20 @@ public final class App extends JFrame implements BrushControl,
     final Map<Layer, LayerControls> layerControls = new HashMap<>();
     final Map<Layer, JCheckBox> layerSoloCheckBoxes = new HashMap<>();
     final Set<CustomLayer> layersWithNoButton = new HashSet<>();
+    /**
+     * The layers which tools created (the bridges and tunnels of paths, the plants and floating islands of node graphs)
+     * and which are in the layer panels.
+     */
+    private final Set<CustomLayer> generatedLayers = new HashSet<>();
+    /**
+     * The layers which tools created and which undo took out of the layer panels, with their floor dimensions (or
+     * {@code null}), so that redo can bring them back.
+     */
+    private final Map<CustomLayer, Dimension> undoneLayers = new HashMap<>();
     final JToggleButton[] customMaterialButtons = new JToggleButton[CUSTOM_TERRAIN_COUNT];
 
     WorldPainter view;
-    DockingManager dockingManager;
+    AreaManager areaManager;
     Paint paint = PaintFactory.NULL_PAINT;
     Set<Layer> hiddenLayers = new HashSet<>();
     Layer soloLayer;
@@ -6740,15 +8499,48 @@ public final class App extends JFrame implements BrushControl,
     private boolean showBackgroundStatus;
     private int backgroundZoom;
     private Operation activeOperation;
+    /**
+     * The view of the map the tools work in: the map, or another view of it in an area of its own.
+     */
+    private WorldPainterView operationsView;
+    private MouseAdapter viewListener;
+    private final Map<String, MapCopy> mapCopies = new HashMap<>();
+    private final Map<String, Terrain3DPanel> terrain3DCopies = new HashMap<>();
     private File lastSelectedFile;
     private JLabel heightLabel, slopeLabel, locationLabel, waterLabel, materialLabel, radiusLabel, zoomLabel, biomeLabel, levelLabel, brushRotationLabel;
+    private JLabel headerTitleLabel, surroundingsNoteLabel;
+    private Terrain3DPanel terrain3DPanel;
+
+    /**
+     * The pages of the areas which are not built with a {@link DockableFrameBuilder}.
+     */
+    private static final String KEY_LOOK_AND_FEEL = "org.pepsoft.worldpainter.lookAndFeel";
+    private final List<Object[]> toolButtons = new ArrayList<>();
+    private static final String PAGE_MAP = AreaManager.MAIN_PAGE, PAGE_3D = AreaManager.MAIN_PAGE_2, PAGE_COMPOSITION = "composition";
+    /**
+     * The kinds of editors; the pages of each kind share the tabs of the area which shows them.
+     */
+    static final String GROUP_COMPOSITION = "composition";
+    static final String GROUP_MAP = "map", GROUP_3D = "view3d", GROUP_TOOLS = "tools", GROUP_TOOL_SETTINGS = "toolSettings",
+            GROUP_BRUSHES = "brushes", GROUP_PROPERTIES = "properties", GROUP_PAINT = "paint";
+    /**
+     * The columns of the editor type menu.
+     */
+    private static final String CATEGORY_VIEW = "View", CATEGORY_TOOLS = "Tools", CATEGORY_PAINT = "Paint", CATEGORY_WORLD = "World";
+    private JCheckBox showSurroundingsCheckBox;
+    private JSlider surroundingsMarginSlider;
+    private JTextField seedField;
+    private JButton blendIntoSeedButton;
+    private JButton findSeedButton;
+    private JButton themeToggleButton;
+    private final boolean fullWindowContent;
     private int radius = 50;
     private Brush brush = SymmetricBrush.PLATEAU_CIRCLE, toolBrush = SymmetricBrush.COSINE_CIRCLE;
     private boolean programmaticChange;
     private UndoManager currentUndoManager;
     private JSlider levelSlider, brushRotationSlider;
-    private float level = 0.51f, toolLevel = 0.51f;
-    private int maxRadius = DEFAULT_MAX_RADIUS, brushRotation = 0, toolBrushRotation = 0, previousBrushRotation = 0;
+    private float level = 0.51f;
+    private int maxRadius = DEFAULT_MAX_RADIUS, brushRotation = 0, previousBrushRotation = 0;
     private JComboBox<TerrainMode> terrainModeComboBox;
     private JCheckBox terrainSoloCheckBox;
     private JToggleButton setSpawnPointToggleButton, eyedropperToggleButton;
@@ -6757,17 +8549,22 @@ public final class App extends JFrame implements BrushControl,
     private ColourScheme selectedColourScheme;
     private BiomeHelper biomeHelper;
     private SortedMap<String, BrushGroup> customBrushes;
+    /**
+     * The keys of the pages of the groups of custom brushes.
+     */
+    private final List<String> customBrushPageKeys = new ArrayList<>();
     private ThreeDeeFrame threeDeeFrame;
     private BiomesViewerFrame biomesViewerFrame;
     private BiomesPanel biomesPanel;
     private DockableFrame biomesPanelFrame;
-    private Filter filter, toolFilter;
+    private Filter filter;
     private boolean hideAbout, hidePreferences, hideExit;
     private PaintUpdater paintUpdater = () -> {
         // Do nothing
     };
     private JMenu recentMenu;
     private JPanel toolSettingsPanel, customTerrainPanel;
+    private org.pepsoft.worldpainter.design.EmptyState toolSettingsEmptyState;
     private Timer autosaveTimer;
     private int pauseAutosave;
     private long autosaveInhibitedUntil;
@@ -6775,7 +8572,11 @@ public final class App extends JFrame implements BrushControl,
     private String outsideDimensionLabel;
     private TerrainMode terrainMode = SHOW_TERRAIN;
 
-    public static final Image ICON = IconUtils.loadScaledImage("org/pepsoft/worldpainter/icons/shovel-icon.png");
+    /**
+     * The application icon in several sizes, largest first.
+     */
+    public static final List<Image> ICONS = loadAppIcons();
+    public static final Image ICON = ICONS.get(0);
     
     public static final int DEFAULT_MAX_RADIUS = 300;
 
@@ -6783,6 +8584,7 @@ public final class App extends JFrame implements BrushControl,
     public static final String KEY_ICON = "org.pepsoft.worldpainter.icon";
     public static final String KEY_THUMBNAIL = "org.pepsoft.worldpainter.thumbnail";
     public static final String KEY_PAINT_ID = "org.pepsoft.worldpainter.paint.id";
+    private static final String KEY_SEARCH_TEXT = "org.pepsoft.worldpainter.searchText";
 
     public static final Insets BUTTON_INSETS = new Insets(3, 5, 3, 5) {
         @Override
@@ -6857,6 +8659,12 @@ public final class App extends JFrame implements BrushControl,
 
     private static final String IMPORT_WARNING_KEY = "org.pepsoft.worldpainter.importWarning";
     private static final String BRUSH_FOLDER_TIP_KEY = "org.pepsoft.worldpainter.brushFolderTip";
+    private static final String BRUSHES_IMPORTED_KEY = "org.pepsoft.worldpainter.brushesImportedFromWorldPainter";
+    /**
+     * Client property of the pages and panels of brushes: the name of the group of custom brushes to which brushes
+     * dropped on them go.
+     */
+    private static final String KEY_BRUSH_GROUP = "WorldPainter.brushGroup";
 
     static final String MERGE_WARNING_KEY = "org.pepsoft.worldpainter.mergeWarning";
 
@@ -7022,15 +8830,20 @@ public final class App extends JFrame implements BrushControl,
     public enum Mode { WORLDPAINTER, MINECRAFTMAPEDITOR }
 
     class BrushGroup {
-        BrushGroup(String name, BufferedImage icon, List<Brush> brushes) {
+        BrushGroup(String name, BufferedImage icon, List<Brush> brushes, File dir) {
             this.name = name;
             this.icon = icon;
             this.brushes = brushes;
+            this.dir = dir;
         }
 
         final String name;
         final BufferedImage icon;
         final List<Brush> brushes;
+        /**
+         * The folder of the group.
+         */
+        final File dir;
     }
 
     public enum TerrainMode { SHOW_TERRAIN, HIDE_TERRAIN, DEFAULT_COLOUR_RAMP, DEFAULT_GREYSCALE_RAMP }

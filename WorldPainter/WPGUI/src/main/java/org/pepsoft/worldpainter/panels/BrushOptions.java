@@ -11,8 +11,12 @@ import org.pepsoft.worldpainter.*;
 import org.pepsoft.worldpainter.biomeschemes.BiomeHelper;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiome;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
+import org.pepsoft.worldpainter.help.OptionCards;
+import org.pepsoft.worldpainter.help.ToolCard;
 import org.pepsoft.worldpainter.layers.*;
 import org.pepsoft.worldpainter.operations.Filter;
+import org.pepsoft.worldpainter.selection.SelectionBlock;
+import org.pepsoft.worldpainter.selection.SelectionChunk;
 import org.pepsoft.worldpainter.panels.DefaultFilter.LayerValue;
 import org.pepsoft.worldpainter.panels.DefaultFilter.LevelType;
 import org.pepsoft.worldpainter.tools.Eyedropper;
@@ -23,6 +27,10 @@ import javax.swing.*;
 import javax.swing.JSpinner.NumberEditor;
 import java.awt.*;
 import java.awt.event.ActionEvent;
+import java.awt.event.FocusAdapter;
+import java.awt.event.FocusEvent;
+import java.awt.event.KeyEvent;
+import java.awt.event.MouseEvent;
 import java.awt.image.BufferedImage;
 import java.util.List;
 import java.util.*;
@@ -57,6 +65,31 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         // Eliminate thousands separators to make spinners smaller:
         spinnerAbove.setEditor(new NumberEditor(spinnerAbove, "0"));
         spinnerBelow.setEditor(new NumberEditor(spinnerBelow, "0"));
+        spinnerCurvature.setEditor(new NumberEditor(spinnerCurvature, "0.0"));
+
+        heightScale.setListener(this::heightScaleChanged);
+        updateHeightScale();
+
+        // A value which has been typed counts, however the user goes on to do something else. Clicking on the map doesn't
+        // even move the focus, so also watch for that
+        for (JSpinner spinner: new JSpinner[] {spinnerAbove, spinnerBelow, spinnerSlope, spinnerCurvature, spinnerCurvatureRadius}) {
+            final JFormattedTextField field = ((JSpinner.DefaultEditor) spinner.getEditor()).getTextField();
+            field.setFocusLostBehavior(JFormattedTextField.PERSIST);
+            field.addFocusListener(new FocusAdapter() {
+                @Override
+                public void focusLost(FocusEvent e) {
+                    commit(spinner);
+                }
+            });
+        }
+        Toolkit.getDefaultToolkit().addAWTEventListener(this::commitOnClickElsewhere, AWTEvent.MOUSE_EVENT_MASK);
+
+        KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(this::dispatchUndoKey);
+        currentOptions = currentOptions();
+
+        buildLayout();
+        // The selection can change at any time, in many ways
+        new javax.swing.Timer(1000, e -> updateNoSelectionHint()).start();
     }
 
     public ColourScheme getColourScheme() {
@@ -81,46 +114,59 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         }
         this.selectionState = selectionState;
         selectionState.addObserver(this);
-        checkBoxInSelection.setEnabled(selectionState.getValue());
-        checkBoxOutsideSelection.setEnabled(selectionState.getValue());
+        comboBoxMapArea.setEnabled(selectionState.getValue());
     }
 
     public DefaultFilter getFilter() {
-        if (checkBoxInSelection.isSelected() || checkBoxOutsideSelection.isSelected() || checkBoxAbove.isSelected()
-                || checkBoxBelow.isSelected() || checkBoxReplace.isSelected() || (onlyOn != null)
-                || checkBoxExceptOn.isSelected() || (exceptOn != null) || checkBoxAboveSlope.isSelected()
-                || checkBoxBelowSlope.isSelected()) {
+        if ((comboBoxMapArea.getSelectedItem() != MapArea.WHOLE_MAP) || checkBoxAbove.isSelected()
+                || checkBoxBelow.isSelected() || (checkBoxReplace.isSelected() && (onlyOn != null))
+                || (checkBoxExceptOn.isSelected() && (exceptOn != null)) || checkBoxAboveSlope.isSelected()
+                || checkBoxBelowSlope.isSelected() || checkBoxHollows.isSelected() || checkBoxBumps.isSelected()) {
             return new DefaultFilter(App.getInstance().getDimension(),
-                    checkBoxInSelection.isSelected(),
-                    checkBoxOutsideSelection.isSelected(),
+                    comboBoxMapArea.getSelectedItem() == MapArea.INSIDE_SELECTION,
+                    comboBoxMapArea.getSelectedItem() == MapArea.OUTSIDE_SELECTION,
                     checkBoxAbove.isSelected() ? (Integer) spinnerAbove.getValue() : Integer.MIN_VALUE,
                     checkBoxBelow.isSelected() ? (Integer) spinnerBelow.getValue() : Integer.MIN_VALUE,
                     checkBoxFeather.isSelected(),
-                    checkBoxReplace.isSelected(),
+                    checkBoxReplace.isSelected() && (onlyOn != null),
                     onlyOn,
-                    checkBoxExceptOn.isSelected(),
+                    checkBoxExceptOn.isSelected() && (exceptOn != null),
                     exceptOn,
                     (checkBoxAboveSlope.isSelected() || checkBoxBelowSlope.isSelected()) ? (Integer) spinnerSlope.getValue() : -1,
-                    checkBoxAboveSlope.isSelected());
+                    checkBoxAboveSlope.isSelected())
+                    .withCurvature(curvatureMode(), ((Number) spinnerCurvature.getValue()).floatValue(), (Integer) spinnerCurvatureRadius.getValue());
         } else {
             return null;
         }
     }
     
     public void setFilter(DefaultFilter filter) {
+        // Not something the user did here, and it replaces the options whose changes were being remembered
+        historyPaused++;
+        try {
+            applyFilter(filter);
+        } finally {
+            historyPaused--;
+        }
+        undoHistory.clear();
+        redoHistory.clear();
+        currentOptions = currentOptions();
+    }
+
+    private void applyFilter(DefaultFilter filter) {
         if (filter == null) {
-            checkBoxInSelection.setSelected(false);
-            checkBoxOutsideSelection.setSelected(false);
+            comboBoxMapArea.setSelectedItem(MapArea.WHOLE_MAP);
             checkBoxAbove.setSelected(false);
             checkBoxBelow.setSelected(false);
             checkBoxReplace.setSelected(false);
             checkBoxExceptOn.setSelected(false);
             checkBoxAboveSlope.setSelected(false);
             checkBoxBelowSlope.setSelected(false);
+            checkBoxHollows.setSelected(false);
+            checkBoxBumps.setSelected(false);
             onlyOn = exceptOn = null;
         } else {
-            checkBoxInSelection.setSelected(filter.inSelection);
-            checkBoxOutsideSelection.setSelected(filter.outsideSelection);
+            comboBoxMapArea.setSelectedItem(filter.inSelection ? MapArea.INSIDE_SELECTION : (filter.outsideSelection ? MapArea.OUTSIDE_SELECTION : MapArea.WHOLE_MAP));
             checkBoxAbove.setSelected(filter.levelType == LevelType.ABOVE || filter.levelType == LevelType.BETWEEN || filter.levelType == LevelType.OUTSIDE);
             if (filter.aboveLevel != Integer.MIN_VALUE) {
                 spinnerAbove.setValue(filter.aboveLevel);
@@ -134,13 +180,19 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
             if (filter.degrees >= 0) {
                 spinnerSlope.setValue(filter.degrees);
             }
+            checkBoxHollows.setSelected(filter.getCurvatureMode() == DefaultFilter.CURVATURE_HOLLOWS);
+            checkBoxBumps.setSelected(filter.getCurvatureMode() == DefaultFilter.CURVATURE_BUMPS);
+            if (filter.getCurvatureMode() != DefaultFilter.CURVATURE_NONE) {
+                spinnerCurvature.setValue((double) filter.getCurvatureDepth());
+                spinnerCurvatureRadius.setValue(filter.getCurvatureRadius());
+            }
             checkBoxReplace.setSelected(filter.onlyOn);
             checkBoxExceptOn.setSelected(filter.exceptOn);
             final App app = App.getInstance();
             if (filter.onlyOnFilter instanceof OnlyOnTerrainOrLayerFilter) {
                 onlyOn = toPaint((OnlyOnTerrainOrLayerFilter) filter.onlyOnFilter);
-            } else if (filter.onlyOnFilter instanceof CombinedFilter) {
-                onlyOn = ((CombinedFilter) filter.onlyOnFilter).getFilters().stream()
+            } else if (filter.onlyOnFilter instanceof AnyOfFilter) {
+                onlyOn = ((AnyOfFilter) filter.onlyOnFilter).getFilters().stream()
                         .map(f -> toPaint((OnlyOnTerrainOrLayerFilter) f))
                         .collect(Collectors.toCollection(ArrayList::new));
             } else if (filter.onlyOnFilter != null) {
@@ -156,14 +208,20 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
                 throw new UnsupportedOperationException("Unsupported exceptOn filter type " + filter.exceptOnFilter.getClass());
             }
         }
-        installPaint(onlyOn, buttonReplace, checkBoxReplace);
-        installPaint(exceptOn, buttonExceptOn, checkBoxExceptOn);
+        installPaint(onlyOn, buttonReplace);
+        installPaint(exceptOn, buttonExceptOn);
         setControlStates();
     }
 
     public void setMinHeight(int minHeight) {
+        historyPaused++;
         boolean updateFilter = false;
+        final Object oldMinHeight = ((SpinnerNumberModel) spinnerAbove.getModel()).getMinimum();
         ((SpinnerNumberModel) spinnerAbove.getModel()).setMinimum(minHeight);
+        // A limit which is off and was at the end of the scale stays there
+        if ((! checkBoxAbove.isSelected()) && spinnerAbove.getValue().equals(oldMinHeight)) {
+            spinnerAbove.setValue(minHeight);
+        }
         if ((Integer) spinnerAbove.getValue() < minHeight) {
             spinnerAbove.setValue(minHeight);
             updateFilter = true;
@@ -173,26 +231,35 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
             spinnerBelow.setValue(minHeight);
             updateFilter = true;
         }
+        updateHeightScale();
         if (updateFilter) {
             filterChanged();
         }
+        historyPaused--;
     }
 
     public void setMaxHeight(int maxHeight) {
+        historyPaused++;
         boolean updateFilter = false;
+        final Object oldMaxHeight = ((SpinnerNumberModel) spinnerBelow.getModel()).getMaximum();
         ((SpinnerNumberModel) spinnerAbove.getModel()).setMaximum(maxHeight - 1);
         if ((Integer) spinnerAbove.getValue() >= maxHeight) {
             spinnerAbove.setValue(maxHeight - 1);
             updateFilter = true;
         }
         ((SpinnerNumberModel) spinnerBelow.getModel()).setMaximum(maxHeight - 1);
+        if ((! checkBoxBelow.isSelected()) && spinnerBelow.getValue().equals(oldMaxHeight)) {
+            spinnerBelow.setValue(maxHeight - 1);
+        }
         if ((Integer) spinnerBelow.getValue() >= maxHeight) {
             spinnerBelow.setValue(maxHeight - 1);
             updateFilter = true;
         }
+        updateHeightScale();
         if (updateFilter) {
             filterChanged();
         }
+        historyPaused--;
     }
 
     public Listener getListener() {
@@ -217,119 +284,117 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
     
     public void setOnlyOn(Terrain terrain) {
         onlyOn = terrain;
-        installPaint(onlyOn, buttonReplace, checkBoxReplace);
+        installPaint(onlyOn, buttonReplace);
     }
 
     public void setOnlyOn(Layer layer, int value) {
         onlyOn = toPaint(layer, value);
-        installPaint(onlyOn, buttonReplace, checkBoxReplace);
+        installPaint(onlyOn, buttonReplace);
     }
 
     public void addOnlyOn(Terrain terrain) {
         onlyOn = addToSelection(onlyOn, terrain);
-        installPaint(onlyOn, buttonReplace, checkBoxReplace);
+        installPaint(onlyOn, buttonReplace);
     }
 
     public void addOnlyOn(Layer layer, int value) {
         onlyOn = addToSelection(onlyOn, toPaint(layer, value));
-        installPaint(onlyOn, buttonReplace, checkBoxReplace);
+        installPaint(onlyOn, buttonReplace);
     }
 
     public void setExceptOn(Terrain terrain) {
         exceptOn = terrain;
-        installPaint(exceptOn, buttonExceptOn, checkBoxExceptOn);
+        installPaint(exceptOn, buttonExceptOn);
     }
 
     public void setExceptOn(Layer layer, int value) {
         exceptOn = toPaint(layer, value);
-        installPaint(exceptOn, buttonExceptOn, checkBoxExceptOn);
+        installPaint(exceptOn, buttonExceptOn);
     }
 
     public void addExceptOn(Terrain terrain) {
         exceptOn = addToSelection(exceptOn, terrain);
-        installPaint(exceptOn, buttonExceptOn, checkBoxExceptOn);
+        installPaint(exceptOn, buttonExceptOn);
     }
 
     public void addExceptOn(Layer layer, int value) {
         exceptOn = addToSelection(exceptOn, toPaint(layer, value));
-        installPaint(exceptOn, buttonExceptOn, checkBoxExceptOn);
+        installPaint(exceptOn, buttonExceptOn);
     }
 
     // Observer
 
     @Override
     public void update(Observable o, Object selectionMayBePresent) {
-        checkBoxInSelection.setEnabled((boolean) selectionMayBePresent);
-        checkBoxOutsideSelection.setEnabled((boolean) selectionMayBePresent);
+        comboBoxMapArea.setEnabled((boolean) selectionMayBePresent);
     }
 
-    @SuppressWarnings("unchecked") // Guaranteed by code
+    /**
+     * The new selection with an item added, as a new list so that the previous one can still be gone back to.
+     */
     private Object addToSelection(Object currentSelection, Object item) {
-        final List<Object> selection;
-        if (currentSelection instanceof List) {
-            selection = (List<Object>) currentSelection;
-        } else {
-            selection = new ArrayList<>(singleton(currentSelection));
+        final List<Object> selection = itemsOf(currentSelection);
+        if (selection.contains(item)) {
+            return currentSelection;
         }
         selection.add(item);
-        return selection;
+        return (selection.size() == 1) ? item : selection;
+    }
+
+    private Object removeFromSelection(Object currentSelection, Object item) {
+        final List<Object> selection = itemsOf(currentSelection);
+        selection.remove(item);
+        return selection.isEmpty() ? null : ((selection.size() == 1) ? selection.get(0) : selection);
     }
 
     @SuppressWarnings("unchecked") // Guaranteed by code
-    private void installPaint(Object paint, AbstractButton button, JComponent... additionalComponents) {
-        final String text, tooltip;
-        final Icon icon;
-        if (paint == null) {
-            text = "...";
-            icon = null;
-            tooltip = null;
-        } else if (paint instanceof List) {
-            final List<Object> list = (List<Object>) paint;
-            final String symbol = (button == buttonReplace) ? " + " : " / ";
-            if (list.size() > 2) {
-                text = shorten(getText(list.get(0))) + symbol + (list.size() - 1) + " more";
-            } else {
-                text = shorten(getText(list.get(0)) + symbol + shorten(getText(list.get(1))));
-            }
-            final List<ImageIcon> icons = list.stream()
-                    .map(item -> (ImageIcon) getIcon(item))
-                    .filter(Objects::nonNull)
-                    .limit(2)
-                    .collect(toList());
-            if (icons.isEmpty()) {
-                icon = null;
-            } else if (icons.size() == 1) {
-                icon = icons.get(0);
-            } else {
-                final int iconSize = Math.round(16 * getUIScale()), subSize = Math.round(12 * getUIScale());
-                final BufferedImage image = new BufferedImage(iconSize, iconSize, TYPE_INT_ARGB);
-                final Graphics2D g2 = image.createGraphics();
-                try {
-                    g2.setRenderingHint(KEY_INTERPOLATION, VALUE_INTERPOLATION_BICUBIC);
-                    g2.drawImage(icons.get(0).getImage(), 0, 0, subSize, subSize, null);
-                    g2.drawImage(icons.get(1).getImage(), (iconSize - subSize), (iconSize - subSize), subSize, subSize, null);
-                } finally {
-                    g2.dispose();
-                }
-                icon = new ImageIcon(image);
-            }
-            tooltip = "<html>" + ((List<Object>) paint).stream().map(this::getText).collect(joining("<br>")) + "</html>";
+    private static List<Object> itemsOf(Object selection) {
+        if (selection == null) {
+            return new ArrayList<>();
+        } else if (selection instanceof List) {
+            return new ArrayList<>((List<Object>) selection);
         } else {
-            text = getText(paint);
-            icon = getIcon(paint);
-            tooltip = null;
+            return new ArrayList<>(singleton(selection));
         }
-        button.setText(text);
-        button.setIcon(icon);
-        button.setToolTipText(tooltip);
-        for (JComponent additionalComponent: additionalComponents) {
-            additionalComponent.setToolTipText(tooltip);
-        }
-        filterChanged();
     }
 
-    private String shorten(String text) {
-        return (text.length() > 15) ? (text.substring(0, 12) + "...") : text;
+    /**
+     * Show what has been chosen as a list, each with a button to remove it, and a button to add more.
+     */
+    private void installPaint(Object paint, AbstractButton button) {
+        final boolean replace = button == buttonReplace;
+        final SelectionList list = replace ? listReplace : listExceptOn;
+        list.removeAll();
+        for (Object item: itemsOf(paint)) {
+            final JPanel row = new JPanel(new BorderLayout(4, 0));
+            final String text = getText(item);
+            final JLabel label = new JLabel(text, getIcon(item), SwingConstants.LEADING);
+            label.setFont(label.getFont().deriveFont(label.getFont().getSize() - 1f));
+            label.setToolTipText(text);
+            row.add(label, BorderLayout.CENTER);
+            final JButton removeButton = new JButton("\u00d7");
+            removeButton.putClientProperty(com.formdev.flatlaf.FlatClientProperties.BUTTON_TYPE, com.formdev.flatlaf.FlatClientProperties.BUTTON_TYPE_TOOLBAR_BUTTON);
+            removeButton.setMargin(new Insets(0, 4, 0, 4));
+            removeButton.setFocusable(false);
+            removeButton.setToolTipText("Remove " + text);
+            removeButton.addActionListener(e -> {
+                initialiseIfNecessary();
+                if (replace) {
+                    onlyOn = removeFromSelection(onlyOn, item);
+                    installPaint(onlyOn, buttonReplace);
+                } else {
+                    exceptOn = removeFromSelection(exceptOn, item);
+                    installPaint(exceptOn, buttonExceptOn);
+                }
+            });
+            row.add(removeButton, BorderLayout.LINE_END);
+            row.setAlignmentX(LEFT_ALIGNMENT);
+            list.add(row);
+        }
+        button.setText((paint == null) ? "Choose\u2026" : "Add another\u2026");
+        list.revalidate();
+        list.repaint();
+        filterChanged();
     }
 
     private String getText(Object paint) {
@@ -447,20 +512,222 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         }
     }
 
+    /**
+     * Make a value which has been typed into a spinner count, bringing it within the range if necessary, or go back to
+     * the previous value if it isn't a number.
+     */
+    private void commit(JSpinner spinner) {
+        final JFormattedTextField field = ((JSpinner.DefaultEditor) spinner.getEditor()).getTextField();
+        final SpinnerNumberModel model = (SpinnerNumberModel) spinner.getModel();
+        try {
+            if (model.getValue() instanceof Integer) {
+                final int value = Integer.parseInt(field.getText().trim());
+                spinner.setValue(Math.max((Integer) model.getMinimum(), Math.min((Integer) model.getMaximum(), value)));
+            } else {
+                final double value = Double.parseDouble(field.getText().trim().replace(',', '.'));
+                spinner.setValue(Math.max(((Number) model.getMinimum()).doubleValue(), Math.min(((Number) model.getMaximum()).doubleValue(), value)));
+            }
+        } catch (NumberFormatException e) {
+            // Not a number, so show the value which is still in effect again
+        }
+        field.setValue(spinner.getValue());
+    }
+
+    /**
+     * "Inside selection" with nothing selected lets the brush paint nowhere at all, which looks like nothing is
+     * working, so say why.
+     */
+    private void updateNoSelectionHint() {
+        boolean nothingSelected = false;
+        if ((comboBoxMapArea.getSelectedItem() == MapArea.INSIDE_SELECTION) && isShowing()) {
+            final App app = App.getInstanceIfExists();
+            final Dimension dimension = (app != null) ? app.getDimension() : null;
+            nothingSelected = (dimension != null) && (! dimension.containsOneOf(SelectionChunk.INSTANCE, SelectionBlock.INSTANCE));
+        }
+        labelNoSelection.setVisible(nothingSelected);
+    }
+
+    private void commitOnClickElsewhere(AWTEvent event) {
+        if ((event.getID() == MouseEvent.MOUSE_PRESSED) && (event.getSource() instanceof Component)) {
+            final Component clicked = (Component) event.getSource();
+            for (JSpinner spinner: new JSpinner[] {spinnerAbove, spinnerBelow, spinnerSlope, spinnerCurvature, spinnerCurvatureRadius}) {
+                if (((JSpinner.DefaultEditor) spinner.getEditor()).getTextField().isFocusOwner() && (! SwingUtilities.isDescendingFrom(clicked, spinner))) {
+                    commit(spinner);
+                    if (! clicked.isFocusable()) {
+                        // Otherwise the keyboard shortcuts would keep going to the spinner
+                        KeyboardFocusManager.getCurrentKeyboardFocusManager().clearGlobalFocusOwner();
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Ctrl+Z and Ctrl+Y take back changes to these options as long as nothing has been done to the map since. After that
+     * they are left to the undo and redo of the map.
+     */
+    private boolean dispatchUndoKey(KeyEvent event) {
+        if ((event.getID() != KeyEvent.KEY_PRESSED) || (! (event.isControlDown() || event.isMetaDown())) || event.isAltDown()
+                || (! isShowing()) || (KeyboardFocusManager.getCurrentKeyboardFocusManager().getActiveWindow() instanceof Dialog)) {
+            return false;
+        } else if ((event.getKeyCode() == KeyEvent.VK_Z) && (! event.isShiftDown())) {
+            return undo();
+        } else if ((event.getKeyCode() == KeyEvent.VK_Y) || ((event.getKeyCode() == KeyEvent.VK_Z) && event.isShiftDown())) {
+            return redo();
+        } else {
+            return false;
+        }
+    }
+
+    private boolean undo() {
+        // First take back a value which is still being typed
+        for (JSpinner spinner: new JSpinner[] {spinnerAbove, spinnerBelow, spinnerSlope, spinnerCurvature, spinnerCurvatureRadius}) {
+            final JFormattedTextField field = ((JSpinner.DefaultEditor) spinner.getEditor()).getTextField();
+            if (field.isFocusOwner() && (! field.getText().trim().equals(spinner.getValue().toString()))) {
+                field.setValue(spinner.getValue());
+                return true;
+            }
+        }
+        return moveThroughHistory(undoHistory, redoHistory);
+    }
+
+    private boolean redo() {
+        return moveThroughHistory(redoHistory, undoHistory);
+    }
+
+    private boolean moveThroughHistory(Deque<HistoryEntry> from, Deque<HistoryEntry> to) {
+        forgetOutdatedHistory();
+        if (from.isEmpty()) {
+            return false;
+        }
+        to.push(new HistoryEntry(currentOptions, mapState()));
+        restore(from.pop().options);
+        return true;
+    }
+
+    private void rememberChange() {
+        final Options options = currentOptions();
+        if (historyPaused == 0 && (! options.equals(currentOptions))) {
+            forgetOutdatedHistory();
+            // Everything which belongs together counts as one change, such as a whole drag of a bar
+            final long now = System.currentTimeMillis();
+            final int dragNumber = heightScale.getDragNumber();
+            final boolean sameGesture = (! undoHistory.isEmpty()) && (((dragNumber != 0) && (dragNumber == lastDragNumber)) || (now - lastChangeTime < SAME_GESTURE_TIME));
+            if (! sameGesture) {
+                undoHistory.push(new HistoryEntry(currentOptions, mapState()));
+                while (undoHistory.size() > MAX_HISTORY) {
+                    undoHistory.removeLast();
+                }
+            }
+            redoHistory.clear();
+            lastChangeTime = now;
+            lastDragNumber = dragNumber;
+        }
+        currentOptions = options;
+    }
+
+    /**
+     * Once the map has changed, changes to the options from before that can no longer be undone, as Ctrl+Z goes to the
+     * map from then on.
+     */
+    private void forgetOutdatedHistory() {
+        final Object mapState = mapState();
+        undoHistory.removeIf(entry -> ! entry.mapState.equals(mapState));
+        redoHistory.removeIf(entry -> ! entry.mapState.equals(mapState));
+    }
+
+    private Object mapState() {
+        final App app = App.getInstanceIfExists();
+        final Dimension dimension = (app != null) ? app.getDimension() : null;
+        return (dimension != null) ? List.of(System.identityHashCode(dimension), dimension.getChangeNo()) : List.of();
+    }
+
+    private Options currentOptions() {
+        return new Options((MapArea) comboBoxMapArea.getSelectedItem(),
+                checkBoxAbove.isSelected(), (Integer) spinnerAbove.getValue(), checkBoxBelow.isSelected(), (Integer) spinnerBelow.getValue(),
+                checkBoxFeather.isSelected(), checkBoxReplace.isSelected(), onlyOn, checkBoxExceptOn.isSelected(), exceptOn,
+                checkBoxAboveSlope.isSelected(), checkBoxBelowSlope.isSelected(), (Integer) spinnerSlope.getValue(),
+                curvatureMode(), ((Number) spinnerCurvature.getValue()).doubleValue(), (Integer) spinnerCurvatureRadius.getValue());
+    }
+
+    private int curvatureMode() {
+        return checkBoxHollows.isSelected() ? DefaultFilter.CURVATURE_HOLLOWS : (checkBoxBumps.isSelected() ? DefaultFilter.CURVATURE_BUMPS : DefaultFilter.CURVATURE_NONE);
+    }
+
+    private void restore(Options options) {
+        historyPaused++;
+        try {
+            comboBoxMapArea.setSelectedItem(options.mapArea);
+            checkBoxAbove.setSelected(options.above);
+            spinnerAbove.setValue(options.aboveLevel);
+            checkBoxBelow.setSelected(options.below);
+            spinnerBelow.setValue(options.belowLevel);
+            checkBoxFeather.setSelected(options.feather);
+            checkBoxReplace.setSelected(options.replace);
+            onlyOn = options.onlyOn;
+            checkBoxExceptOn.setSelected(options.exceptOnEnabled);
+            exceptOn = options.exceptOn;
+            checkBoxAboveSlope.setSelected(options.aboveSlope);
+            checkBoxBelowSlope.setSelected(options.belowSlope);
+            spinnerSlope.setValue(options.slope);
+            checkBoxHollows.setSelected(options.curvatureMode == DefaultFilter.CURVATURE_HOLLOWS);
+            checkBoxBumps.setSelected(options.curvatureMode == DefaultFilter.CURVATURE_BUMPS);
+            spinnerCurvature.setValue(options.curvatureDepth);
+            spinnerCurvatureRadius.setValue(options.curvatureRadius);
+            installPaint(onlyOn, buttonReplace);
+            installPaint(exceptOn, buttonExceptOn);
+            setControlStates();
+            updateNoSelectionHint();
+            filterChanged();
+        } finally {
+            historyPaused--;
+        }
+        currentOptions = options;
+        lastChangeTime = 0;
+        lastDragNumber = 0;
+    }
+
+    private void heightScaleChanged(boolean aboveActive, int above, boolean belowActive, int below) {
+        initialiseIfNecessary();
+        updatingHeightScale = true;
+        try {
+            checkBoxAbove.setSelected(aboveActive);
+            spinnerAbove.setValue(above);
+            checkBoxBelow.setSelected(belowActive);
+            spinnerBelow.setValue(below);
+        } finally {
+            updatingHeightScale = false;
+        }
+        setControlStates();
+        filterChanged();
+    }
+
+    private void updateHeightScale() {
+        final SpinnerNumberModel model = (SpinnerNumberModel) spinnerAbove.getModel();
+        heightScale.setRange((Integer) model.getMinimum(), (Integer) model.getMaximum());
+        heightScale.setLevels(checkBoxAbove.isSelected(), (Integer) spinnerAbove.getValue(), checkBoxBelow.isSelected(), (Integer) spinnerBelow.getValue());
+    }
+
     private void setControlStates() {
+        updateHeightScale();
         spinnerAbove.setEnabled(checkBoxAbove.isSelected());
         spinnerBelow.setEnabled(checkBoxBelow.isSelected());
         spinnerSlope.setEnabled(checkBoxAboveSlope.isSelected() || checkBoxBelowSlope.isSelected());
-        buttonReplace.setEnabled(checkBoxReplace.isSelected());
-        buttonExceptOn.setEnabled(checkBoxExceptOn.isSelected());
+        spinnerCurvature.setEnabled(checkBoxHollows.isSelected() || checkBoxBumps.isSelected());
+        spinnerCurvatureRadius.setEnabled(checkBoxHollows.isSelected() || checkBoxBumps.isSelected());
+        // The buttons to choose what from only appear when they are needed
+        buttonReplace.setVisible(checkBoxReplace.isSelected());
+        listReplace.setVisible(checkBoxReplace.isSelected());
+        buttonExceptOn.setVisible(checkBoxExceptOn.isSelected());
+        listExceptOn.setVisible(checkBoxExceptOn.isSelected());
         checkBoxFeather.setEnabled(checkBoxAbove.isSelected() || checkBoxBelow.isSelected());
     }
 
     private JPopupMenu createReplaceMenu() {
         final JMenu menu = createObjectSelectionMenu(MENU_ONLY_ON, (object, name, icon) -> {
-            onlyOn = object;
-            installPaint(onlyOn, buttonReplace, checkBoxReplace);
-        }, false, onlyOn);
+            onlyOn = addToSelection(onlyOn, object);
+            installPaint(onlyOn, buttonReplace);
+        }, true, onlyOn);
         final JPopupMenu popupMenu = new BetterJPopupMenu();
         Arrays.stream(menu.getMenuComponents()).forEach(popupMenu::add);
         return popupMenu;
@@ -468,9 +735,9 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
 
     private JPopupMenu createExceptOnMenu() {
         final JMenu menu = createObjectSelectionMenu(MENU_EXCEPT_ON, (object, name, icon) -> {
-            exceptOn = object;
-            installPaint(exceptOn, buttonExceptOn, checkBoxExceptOn);
-        }, false, exceptOn);
+            exceptOn = addToSelection(exceptOn, object);
+            installPaint(exceptOn, buttonExceptOn);
+        }, true, exceptOn);
         final JPopupMenu popupMenu = new BetterJPopupMenu();
         Arrays.stream(menu.getMenuComponents()).forEach(popupMenu::add);
         return popupMenu;
@@ -670,23 +937,6 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         }
         popupMenu.add(annotationsMenu);
 
-        if ((! addAnother) && (currentSelection != null)) {
-            final JMenu subMenu = createObjectSelectionMenu(descriptor, ((object, name, icon) -> {
-                final List<Object> selection;
-                if (currentSelection instanceof List) {
-                    selection = (List<Object>) currentSelection;
-                } else {
-                    selection = new ArrayList<>();
-                    selection.add(currentSelection);
-                }
-                selection.add(object);
-                listener.objectSelected(selection, "Multiple", ICON_PLUS);
-            }), true, currentSelection);
-            subMenu.setText("Add Another");
-            subMenu.setIcon(ICON_PLUS);
-            popupMenu.add(subMenu);
-        }
-
         popupMenu = breakUpLongMenus(popupMenu, 25);
 
         return popupMenu;
@@ -748,16 +998,17 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
     private void showReplaceMenu() {
         App.getInstance().cancelPaintSelection();
         JPopupMenu menu = createReplaceMenu();
-        menu.show(this, buttonReplace.getX() + buttonReplace.getWidth(), buttonReplace.getY());
+        menu.show(checkBoxReplace, 0, checkBoxReplace.getHeight());
     }
     
     private void showExceptOnMenu() {
         App.getInstance().cancelPaintSelection();
         JPopupMenu menu = createExceptOnMenu();
-        menu.show(this, buttonExceptOn.getX() + buttonExceptOn.getWidth(), buttonExceptOn.getY());
+        menu.show(checkBoxExceptOn, 0, checkBoxExceptOn.getHeight());
     }
     
     private void filterChanged() {
+        rememberChange();
         if (listener != null) {
             Filter filter = getFilter();
             if (logger.isTraceEnabled()) {
@@ -776,6 +1027,8 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
     // <editor-fold defaultstate="collapsed" desc="Generated Code">//GEN-BEGIN:initComponents
     private void initComponents() {
 
+        heightScale = new org.pepsoft.worldpainter.panels.HeightFilterScale();
+        labelNoSelection = new javax.swing.JLabel();
         checkBoxAbove = new javax.swing.JCheckBox();
         spinnerAbove = new javax.swing.JSpinner();
         checkBoxBelow = new javax.swing.JCheckBox();
@@ -789,8 +1042,7 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         checkBoxBelowSlope = new javax.swing.JCheckBox();
         spinnerSlope = new javax.swing.JSpinner();
         jLabel1 = new javax.swing.JLabel();
-        checkBoxInSelection = new javax.swing.JCheckBox();
-        checkBoxOutsideSelection = new javax.swing.JCheckBox();
+        comboBoxMapArea = new javax.swing.JComboBox<>(MapArea.values());
 
         checkBoxAbove.setFont(checkBoxAbove.getFont().deriveFont(checkBoxAbove.getFont().getSize()-1f));
         checkBoxAbove.setText("at or above");
@@ -835,8 +1087,8 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         });
 
         buttonReplace.setFont(buttonReplace.getFont().deriveFont(buttonReplace.getFont().getSize()-1f));
-        buttonReplace.setText("...");
-        buttonReplace.setEnabled(false);
+        buttonReplace.setText("Choose\u2026");
+        buttonReplace.setVisible(false);
         buttonReplace.addActionListener(new java.awt.event.ActionListener() {
             public void actionPerformed(java.awt.event.ActionEvent evt) {
                 buttonReplaceActionPerformed(evt);
@@ -844,7 +1096,7 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         });
 
         checkBoxFeather.setFont(checkBoxFeather.getFont().deriveFont(checkBoxFeather.getFont().getSize()-1f));
-        checkBoxFeather.setText("feather");
+        checkBoxFeather.setText("fade at the limits");
         checkBoxFeather.setEnabled(false);
         checkBoxFeather.addActionListener(new java.awt.event.ActionListener() {
             public void actionPerformed(java.awt.event.ActionEvent evt) {
@@ -861,8 +1113,8 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         });
 
         buttonExceptOn.setFont(buttonExceptOn.getFont().deriveFont(buttonExceptOn.getFont().getSize()-1f));
-        buttonExceptOn.setText("...");
-        buttonExceptOn.setEnabled(false);
+        buttonExceptOn.setText("Choose\u2026");
+        buttonExceptOn.setVisible(false);
         buttonExceptOn.addActionListener(new java.awt.event.ActionListener() {
             public void actionPerformed(java.awt.event.ActionEvent evt) {
                 buttonExceptOnActionPerformed(evt);
@@ -897,84 +1149,124 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         jLabel1.setFont(jLabel1.getFont().deriveFont(jLabel1.getFont().getSize()-1f));
         jLabel1.setText("degrees");
 
-        checkBoxInSelection.setFont(checkBoxInSelection.getFont().deriveFont(checkBoxInSelection.getFont().getSize()-1f));
-        checkBoxInSelection.setText("inside selection");
-        checkBoxInSelection.addActionListener(new java.awt.event.ActionListener() {
-            public void actionPerformed(java.awt.event.ActionEvent evt) {
-                checkBoxInSelectionActionPerformed(evt);
-            }
-        });
+        comboBoxMapArea.setFont(comboBoxMapArea.getFont().deriveFont(comboBoxMapArea.getFont().getSize()-1f));
+        comboBoxMapArea.addActionListener(evt -> comboBoxMapAreaActionPerformed());
 
-        checkBoxOutsideSelection.setFont(checkBoxOutsideSelection.getFont().deriveFont(checkBoxOutsideSelection.getFont().getSize()-1f));
-        checkBoxOutsideSelection.setText("outside selection");
-        checkBoxOutsideSelection.addActionListener(new java.awt.event.ActionListener() {
-            public void actionPerformed(java.awt.event.ActionEvent evt) {
-                checkBoxOutsideSelectionActionPerformed(evt);
-            }
-        });
-
-        javax.swing.GroupLayout layout = new javax.swing.GroupLayout(this);
-        this.setLayout(layout);
-        layout.setHorizontalGroup(
-            layout.createParallelGroup(javax.swing.GroupLayout.Alignment.LEADING)
-            .addComponent(checkBoxInSelection)
-            .addComponent(checkBoxBelow)
-            .addComponent(checkBoxReplace)
-            .addComponent(checkBoxExceptOn)
-            .addGroup(layout.createSequentialGroup()
-                .addComponent(checkBoxAboveSlope)
-                .addGap(0, 0, 0)
-                .addComponent(checkBoxBelowSlope))
-            .addGroup(layout.createSequentialGroup()
-                .addContainerGap()
-                .addGroup(layout.createParallelGroup(javax.swing.GroupLayout.Alignment.LEADING)
-                    .addComponent(spinnerAbove, javax.swing.GroupLayout.PREFERRED_SIZE, javax.swing.GroupLayout.DEFAULT_SIZE, javax.swing.GroupLayout.PREFERRED_SIZE)
-                    .addComponent(spinnerBelow, javax.swing.GroupLayout.PREFERRED_SIZE, javax.swing.GroupLayout.DEFAULT_SIZE, javax.swing.GroupLayout.PREFERRED_SIZE)
-                    .addComponent(checkBoxFeather)
-                    .addComponent(buttonReplace)
-                    .addComponent(buttonExceptOn)
-                    .addGroup(layout.createSequentialGroup()
-                        .addComponent(spinnerSlope, javax.swing.GroupLayout.PREFERRED_SIZE, javax.swing.GroupLayout.DEFAULT_SIZE, javax.swing.GroupLayout.PREFERRED_SIZE)
-                        .addGap(0, 0, 0)
-                        .addComponent(jLabel1))))
-            .addComponent(checkBoxAbove)
-            .addComponent(checkBoxOutsideSelection)
-        );
-        layout.setVerticalGroup(
-            layout.createParallelGroup(javax.swing.GroupLayout.Alignment.LEADING)
-            .addGroup(layout.createSequentialGroup()
-                .addGap(0, 0, 0)
-                .addComponent(checkBoxInSelection)
-                .addPreferredGap(javax.swing.LayoutStyle.ComponentPlacement.RELATED)
-                .addComponent(checkBoxOutsideSelection)
-                .addPreferredGap(javax.swing.LayoutStyle.ComponentPlacement.RELATED)
-                .addComponent(checkBoxAbove)
-                .addPreferredGap(javax.swing.LayoutStyle.ComponentPlacement.RELATED)
-                .addComponent(spinnerAbove, javax.swing.GroupLayout.PREFERRED_SIZE, javax.swing.GroupLayout.DEFAULT_SIZE, javax.swing.GroupLayout.PREFERRED_SIZE)
-                .addPreferredGap(javax.swing.LayoutStyle.ComponentPlacement.RELATED)
-                .addComponent(checkBoxBelow)
-                .addGap(0, 0, 0)
-                .addComponent(spinnerBelow, javax.swing.GroupLayout.PREFERRED_SIZE, javax.swing.GroupLayout.DEFAULT_SIZE, javax.swing.GroupLayout.PREFERRED_SIZE)
-                .addGap(0, 0, 0)
-                .addComponent(checkBoxFeather)
-                .addPreferredGap(javax.swing.LayoutStyle.ComponentPlacement.RELATED)
-                .addComponent(checkBoxReplace)
-                .addGap(0, 0, 0)
-                .addComponent(buttonReplace)
-                .addPreferredGap(javax.swing.LayoutStyle.ComponentPlacement.RELATED)
-                .addComponent(checkBoxExceptOn)
-                .addGap(0, 0, 0)
-                .addComponent(buttonExceptOn)
-                .addPreferredGap(javax.swing.LayoutStyle.ComponentPlacement.RELATED)
-                .addGroup(layout.createParallelGroup(javax.swing.GroupLayout.Alignment.BASELINE)
-                    .addComponent(checkBoxAboveSlope)
-                    .addComponent(checkBoxBelowSlope))
-                .addGap(0, 0, 0)
-                .addGroup(layout.createParallelGroup(javax.swing.GroupLayout.Alignment.BASELINE)
-                    .addComponent(spinnerSlope, javax.swing.GroupLayout.PREFERRED_SIZE, javax.swing.GroupLayout.DEFAULT_SIZE, javax.swing.GroupLayout.PREFERRED_SIZE)
-                    .addComponent(jLabel1)))
-        );
+        labelNoSelection.setFont(labelNoSelection.getFont().deriveFont(labelNoSelection.getFont().getSize()-2f));
+        labelNoSelection.setText("<html>Nothing is selected on<br>the map, so this brush<br>won't paint anywhere</html>");
+        labelNoSelection.setVisible(false);
     }// </editor-fold>//GEN-END:initComponents
+
+    /**
+     * One column in a narrow panel; in a wider one the fields which belong together go next to each other.
+     */
+    private void buildLayout() {
+        setLayout(new GridBagLayout());
+        final GridBagConstraints constraints = new GridBagConstraints();
+        constraints.gridwidth = GridBagConstraints.REMAINDER;
+        constraints.anchor = GridBagConstraints.FIRST_LINE_START;
+        constraints.fill = GridBagConstraints.HORIZONTAL;
+        constraints.weightx = 1.0;
+
+        final JLabel mapAreaTitle = sectionTitle("Where on the map");
+        final ToolCard mapAreaCard = OptionCards.whereOnTheMap();
+        ToolCard.showOnHover(mapAreaTitle, mapAreaCard);
+        ToolCard.showOnHover(comboBoxMapArea, mapAreaCard);
+        add(mapAreaTitle, constraints);
+        // Not as wide as its longest item, which would make the whole panel wider; it gets the width of the panel anyway
+        comboBoxMapArea.setPreferredSize(new java.awt.Dimension(1, comboBoxMapArea.getPreferredSize().height));
+        constraints.insets = new Insets(2, 0, 0, 0);
+        add(comboBoxMapArea, constraints);
+        add(labelNoSelection, constraints);
+
+        constraints.insets = new Insets(10, 0, 0, 0);
+        add(heightScale, constraints);
+        final JPanel heightFields = new JPanel(new org.pepsoft.worldpainter.util.ResponsiveColumnsLayout(scaled(COLUMN_WIDTH), scaled(4), 2));
+        heightFields.add(withCard(block(checkBoxAbove, spinnerAbove), OptionCards.atOrAbove()));
+        heightFields.add(withCard(block(checkBoxBelow, spinnerBelow), OptionCards.atOrBelow()));
+        constraints.insets = new Insets(4, 0, 0, 0);
+        add(heightFields, constraints);
+        constraints.insets = new Insets(0, 0, 0, 0);
+        add(withCard(checkBoxFeather, OptionCards.fade()), constraints);
+
+        constraints.insets = new Insets(10, 0, 0, 0);
+        add(sectionTitle("What is on the map"), constraints);
+        final JPanel otherFields = new JPanel(new org.pepsoft.worldpainter.util.ResponsiveColumnsLayout(scaled(COLUMN_WIDTH), scaled(4), 3));
+        otherFields.add(withCard(block(checkBoxReplace, listReplace, buttonReplace), OptionCards.onlyOn()));
+        otherFields.add(withCard(block(checkBoxExceptOn, listExceptOn, buttonExceptOn), OptionCards.exceptOn()));
+        final JLabel slopeLabel = new JLabel("slope");
+        slopeLabel.setFont(slopeLabel.getFont().deriveFont(slopeLabel.getFont().getSize() - 1f));
+        otherFields.add(withCard(block(slopeLabel, row(checkBoxAboveSlope, checkBoxBelowSlope), row(spinnerSlope, jLabel1)), OptionCards.slope()));
+        final JLabel curvatureLabel = new JLabel("curvature");
+        curvatureLabel.setFont(curvatureLabel.getFont().deriveFont(curvatureLabel.getFont().getSize() - 1f));
+        final JLabel blocksLabel = new JLabel("blocks deep");
+        blocksLabel.setFont(blocksLabel.getFont().deriveFont(blocksLabel.getFont().getSize() - 1f));
+        final JLabel aroundLabel = new JLabel("blocks around");
+        aroundLabel.setFont(aroundLabel.getFont().deriveFont(aroundLabel.getFont().getSize() - 1f));
+        for (JCheckBox checkBox: new JCheckBox[] {checkBoxHollows, checkBoxBumps}) {
+            checkBox.setFont(checkBox.getFont().deriveFont(checkBox.getFont().getSize() - 1f));
+            checkBox.addActionListener(e -> {
+                initialiseIfNecessary();
+                if (checkBox.isSelected()) {
+                    ((checkBox == checkBoxHollows) ? checkBoxBumps : checkBoxHollows).setSelected(false);
+                }
+                setControlStates();
+                filterChanged();
+            });
+        }
+        spinnerCurvature.setFont(spinnerCurvature.getFont().deriveFont(spinnerCurvature.getFont().getSize() - 1f));
+        spinnerCurvature.setEnabled(false);
+        spinnerCurvature.addChangeListener(e -> filterChanged());
+        spinnerCurvature.setToolTipText("<html><b>Depth</b><br>How much higher (for hollows) or lower (for bumps) the land around must be, in blocks.<br>Small values also take in gentle hollows and bumps</html>");
+        spinnerCurvatureRadius.setFont(spinnerCurvatureRadius.getFont().deriveFont(spinnerCurvatureRadius.getFont().getSize() - 1f));
+        spinnerCurvatureRadius.setEnabled(false);
+        spinnerCurvatureRadius.addChangeListener(e -> filterChanged());
+        spinnerCurvatureRadius.setToolTipText("<html><b>Reach</b><br>How far around each point the land is compared with it, in blocks.<br>Larger values find broader valleys and ridges and reach further up their sides;<br>smaller ones keep to the very bottom of hollows and the very top of bumps</html>");
+        otherFields.add(withCard(block(curvatureLabel, row(checkBoxHollows, checkBoxBumps), row(spinnerCurvature, blocksLabel), row(spinnerCurvatureRadius, aroundLabel)), OptionCards.curvature()));
+        constraints.insets = new Insets(2, 0, 0, 0);
+        add(otherFields, constraints);
+    }
+
+    private static <T extends JComponent> T withCard(T component, ToolCard card) {
+        ToolCard.showOnHover(component, card);
+        return component;
+    }
+
+    private static int scaled(int size) {
+        return com.formdev.flatlaf.util.UIScale.scale(size);
+    }
+
+    private static JLabel sectionTitle(String text) {
+        final JLabel label = new JLabel(text);
+        label.setFont(label.getFont().deriveFont(label.getFont().getSize() - 2f));
+        return label;
+    }
+
+    /**
+     * Components under each other, as wide as there is room for if they are buttons, and otherwise as wide as they want
+     * to be.
+     */
+    private static JPanel block(JComponent... components) {
+        final JPanel block = new JPanel();
+        block.setLayout(new BoxLayout(block, BoxLayout.Y_AXIS));
+        for (JComponent component: components) {
+            component.setAlignmentX(LEFT_ALIGNMENT);
+            if (! (component instanceof SelectionList)) {
+                final java.awt.Dimension size = component.getPreferredSize();
+                component.setMaximumSize(new java.awt.Dimension((component instanceof JButton) ? Short.MAX_VALUE : size.width, size.height));
+            }
+            block.add(component);
+        }
+        return block;
+    }
+
+    private static JPanel row(JComponent... components) {
+        final JPanel row = new JPanel(new FlowLayout(FlowLayout.LEADING, 0, 0));
+        for (JComponent component: components) {
+            row.add(component);
+        }
+        return row;
+    }
 
     private void initialiseIfNecessary() {
         if (! initialised) {
@@ -1033,11 +1325,17 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
     }//GEN-LAST:event_buttonReplaceActionPerformed
 
     private void spinnerAboveStateChanged(javax.swing.event.ChangeEvent evt) {//GEN-FIRST:event_spinnerAboveStateChanged
-        filterChanged();
+        if (! updatingHeightScale) {
+            updateHeightScale();
+            filterChanged();
+        }
     }//GEN-LAST:event_spinnerAboveStateChanged
 
     private void spinnerBelowStateChanged(javax.swing.event.ChangeEvent evt) {//GEN-FIRST:event_spinnerBelowStateChanged
-        filterChanged();
+        if (! updatingHeightScale) {
+            updateHeightScale();
+            filterChanged();
+        }
     }//GEN-LAST:event_spinnerBelowStateChanged
 
     private void checkBoxFeatherActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_checkBoxFeatherActionPerformed
@@ -1080,23 +1378,15 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         filterChanged();
     }//GEN-LAST:event_spinnerSlopeStateChanged
 
-    private void checkBoxInSelectionActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_checkBoxInSelectionActionPerformed
+    private void comboBoxMapAreaActionPerformed() {
         initialiseIfNecessary();
-        if (checkBoxInSelection.isSelected() && checkBoxOutsideSelection.isSelected()) {
-            checkBoxOutsideSelection.setSelected(false);
-        }
+        updateNoSelectionHint();
         filterChanged();
-    }//GEN-LAST:event_checkBoxInSelectionActionPerformed
-
-    private void checkBoxOutsideSelectionActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_checkBoxOutsideSelectionActionPerformed
-        initialiseIfNecessary();
-        if (checkBoxOutsideSelection.isSelected() && checkBoxInSelection.isSelected()) {
-            checkBoxInSelection.setSelected(false);
-        }
-        filterChanged();
-    }//GEN-LAST:event_checkBoxOutsideSelectionActionPerformed
+    }
 
     // Variables declaration - do not modify//GEN-BEGIN:variables
+    private org.pepsoft.worldpainter.panels.HeightFilterScale heightScale;
+    private javax.swing.JLabel labelNoSelection;
     private javax.swing.JButton buttonExceptOn;
     private javax.swing.JButton buttonReplace;
     private javax.swing.JCheckBox checkBoxAbove;
@@ -1105,8 +1395,7 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
     private javax.swing.JCheckBox checkBoxBelowSlope;
     private javax.swing.JCheckBox checkBoxExceptOn;
     private javax.swing.JCheckBox checkBoxFeather;
-    private javax.swing.JCheckBox checkBoxInSelection;
-    private javax.swing.JCheckBox checkBoxOutsideSelection;
+    private javax.swing.JComboBox<MapArea> comboBoxMapArea;
     private javax.swing.JCheckBox checkBoxReplace;
     private javax.swing.JLabel jLabel1;
     private javax.swing.JSpinner spinnerAbove;
@@ -1127,12 +1416,69 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
     public static final String MENU_EXCEPT_ON = "exceptOn";
     
     private static final Icon ICON_WATER = loadScaledIcon("org/pepsoft/worldpainter/icons/flood.png");
+    private final SelectionList listReplace = new SelectionList(), listExceptOn = new SelectionList();
+    private boolean updatingHeightScale;
+    private final Deque<HistoryEntry> undoHistory = new ArrayDeque<>(), redoHistory = new ArrayDeque<>();
+    private Options currentOptions;
+    private int historyPaused, lastDragNumber;
+    private long lastChangeTime;
+    private static final int MAX_HISTORY = 100, COLUMN_WIDTH = 135;
+    private static final long SAME_GESTURE_TIME = 300;
     private static final Icon ICON_LAVA = loadScaledIcon("org/pepsoft/worldpainter/icons/flood_with_lava.png");
     private static final Icon ICON_EYEDROPPER = loadScaledIcon("org/pepsoft/worldpainter/icons/eyedropper.png");
     private static final Icon ICON_PLUS = loadScaledIcon("org/pepsoft/worldpainter/icons/plus.png");
     private static final Logger logger = LoggerFactory.getLogger(BrushOptions.class);
     private static final long serialVersionUID = 1L;
     
+    /**
+     * The terrain types and layers which have been chosen, under each other, as high as they need to be.
+     */
+    private static final class SelectionList extends JPanel {
+        SelectionList() {
+            setLayout(new BoxLayout(this, BoxLayout.Y_AXIS));
+            setVisible(false);
+        }
+
+        @Override
+        public java.awt.Dimension getMaximumSize() {
+            return new java.awt.Dimension(Short.MAX_VALUE, getPreferredSize().height);
+        }
+    }
+
+    /**
+     * The part of the map a brush can be limited to, by the selection which was made on it.
+     */
+    private enum MapArea {
+        WHOLE_MAP("Whole map"), INSIDE_SELECTION("Inside selection"), OUTSIDE_SELECTION("Outside selection");
+
+        MapArea(String displayName) {
+            this.displayName = displayName;
+        }
+
+        @Override
+        public String toString() {
+            return displayName;
+        }
+
+        private final String displayName;
+    }
+
+    /**
+     * The state of all the options, to go back to.
+     */
+    private record Options(MapArea mapArea, boolean above, int aboveLevel, boolean below, int belowLevel,
+                           boolean feather, boolean replace, Object onlyOn, boolean exceptOnEnabled, Object exceptOn,
+                           boolean aboveSlope, boolean belowSlope, int slope, int curvatureMode, double curvatureDepth, int curvatureRadius) {}
+
+    private final JCheckBox checkBoxHollows = new JCheckBox("hollows"), checkBoxBumps = new JCheckBox("bumps");
+    private final JSpinner spinnerCurvature = new JSpinner(new SpinnerNumberModel(1.0, 0.1, 40.0, 0.1));
+    private final JSpinner spinnerCurvatureRadius = new JSpinner(new SpinnerNumberModel(DefaultFilter.CURVATURE_RADIUS, 2, 48, 1));
+
+    /**
+     * Options to go back to, and the state of the map when they were left, since they only apply to that.
+     */
+    private record HistoryEntry(Options options, Object mapState) {}
+
     public interface Listener {
         void filterChanged(Filter newFilter);
     }

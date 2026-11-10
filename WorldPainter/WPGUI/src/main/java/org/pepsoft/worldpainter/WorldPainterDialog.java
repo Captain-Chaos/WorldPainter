@@ -48,6 +48,17 @@ public class WorldPainterDialog extends JDialog {
             });
         }
 
+        // Some dialogs ignore the close button of their window, to decide themselves what closing means (such as
+        // stopping what they are running first); without this they could not be closed with it at all
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                if (getDefaultCloseOperation() == DO_NOTHING_ON_CLOSE) {
+                    cancel();
+                }
+            }
+        });
+
         ActionMap actionMap = rootPane.getActionMap();
         actionMap.put("cancel", new AbstractAction("cancel") {
             @Override
@@ -73,6 +84,16 @@ public class WorldPainterDialog extends JDialog {
             });
             inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_F1, 0), "help");
         }
+    }
+
+    @Override
+    public void setVisible(boolean visible) {
+        if (visible && (! designApplied)) {
+            // A banner which says what the window is for, for the main windows
+            designApplied = true;
+            org.pepsoft.worldpainter.design.DialogDesign.decorate(this);
+        }
+        super.setVisible(visible);
     }
 
     public final boolean isCancelled() {
@@ -125,4 +146,6 @@ public class WorldPainterDialog extends JDialog {
     private boolean cancelled = true;
     
     private static final long serialVersionUID = 1L;
+
+    private boolean designApplied;
 }

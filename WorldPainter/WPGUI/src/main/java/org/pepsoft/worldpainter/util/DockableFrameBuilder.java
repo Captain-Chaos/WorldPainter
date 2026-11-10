@@ -1,9 +1,8 @@
 package org.pepsoft.worldpainter.util;
 
-import com.jidesoft.docking.DockContext;
-import com.jidesoft.docking.DockableFrame;
 import org.pepsoft.util.IconUtils;
 import org.pepsoft.worldpainter.App;
+import org.pepsoft.worldpainter.docking.DockableFrame;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -13,7 +12,6 @@ import java.awt.image.AffineTransformOp;
 import java.awt.image.BufferedImage;
 import java.awt.image.BufferedImageOp;
 
-import static com.jidesoft.docking.DockableFrame.*;
 import static java.awt.GridBagConstraints.HORIZONTAL;
 import static javax.swing.ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER;
 import static javax.swing.ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED;
@@ -21,12 +19,19 @@ import static javax.swing.SwingConstants.VERTICAL;
 import static org.pepsoft.util.GUIUtils.getUIScale;
 import static org.pepsoft.worldpainter.App.KEY_ICON;
 
+/**
+ * Builds a page for the {@link org.pepsoft.worldpainter.docking.AreaManager}: the component in a panel (which scrolls,
+ * if asked), with a short explanation at the top if there is one.
+ */
 public class DockableFrameBuilder {
-    public DockableFrameBuilder(Component component, String title, int side, int index) {
+    /**
+     * @param group The kind of editor the page belongs to; pages of the same kind share the tabs of the area which
+     *              shows them.
+     */
+    public DockableFrameBuilder(Component component, String title, String group) {
         this.component = component;
         this.title = title;
-        this.side = side;
-        this.index = index;
+        this.group = group;
         id = (Character.toLowerCase(title.charAt(0)) + title.substring(1)).replaceAll("\\s", "");
     }
 
@@ -47,6 +52,31 @@ public class DockableFrameBuilder {
 
     public DockableFrameBuilder withMargin(int margin) {
         this.margin = margin;
+        return this;
+    }
+
+    /**
+     * Add a short explanation of what the panel is for at the top of the panel, also used for its tab and in the
+     * editor type menu.
+     */
+    public DockableFrameBuilder withDescription(String description) {
+        this.description = description;
+        return this;
+    }
+
+    /**
+     * Say what the panel is for in its tab and in the editor type menu only, for panels which explain themselves.
+     */
+    public DockableFrameBuilder withSummary(String summary) {
+        this.summary = summary;
+        return this;
+    }
+
+    /**
+     * List the page in another column of the editor type menu than the one of its kind of editor.
+     */
+    public DockableFrameBuilder inCategory(String category) {
+        this.category = category;
         return this;
     }
 
@@ -77,18 +107,33 @@ public class DockableFrameBuilder {
             panel.add(new JPanel(), constraints);
         }
         if (scrollable) {
-            final JScrollPane scrollPane = new JScrollPane(panel, VERTICAL_SCROLLBAR_AS_NEEDED, HORIZONTAL_SCROLLBAR_NEVER);
-            scrollPane.setBorder(null);
+            final JScrollPane scrollPane = new JScrollPane(panel, VERTICAL_SCROLLBAR_AS_NEEDED, HORIZONTAL_SCROLLBAR_NEVER) {
+                @Override
+                public boolean isValidateRoot() {
+                    // Let changes in size of the contents reach the areas, so that an area which takes the height of
+                    // its page (such as that of the tool settings) follows it
+                    return false;
+                }
+            };
+            scrollPane.setBorder(BorderFactory.createEmptyBorder());
             dockableFrame.add(scrollPane, BorderLayout.CENTER);
         } else {
             dockableFrame.add(panel, BorderLayout.CENTER);
         }
+        if (description != null) {
+            // The title is in the header of the area. A fixed width makes the text wrap instead of widening the area
+            final JLabel header = new JLabel("<html><div style=\"width: " + Math.round(170 * getUIScale()) + "px\">" + description + "</div></html>");
+            header.putClientProperty("FlatLaf.style", "font: -1; foreground: $WorldPainter.mutedForeground");
+            header.setBorder(new HairlineBorder(false, false, true, false, new Insets(6, 8, 6, 8)));
+            // The card of the editor type menu says it already
+            header.putClientProperty(org.pepsoft.worldpainter.docking.PagePreview.KEY_SKIP, Boolean.TRUE);
+            dockableFrame.add(header, BorderLayout.NORTH);
+        }
 
-        // Use title everywhere
         dockableFrame.setTitle(title);
-        dockableFrame.setSideTitle(title);
-        dockableFrame.setTabTitle(title);
-        dockableFrame.setToolTipText(title);
+        dockableFrame.setDescription((description != null) ? description : summary);
+        dockableFrame.setGroup(group);
+        dockableFrame.setCategory(category);
 
         // Try to find an icon to use for the tab
         if ((icon == null) && (component instanceof Container)) {
@@ -114,35 +159,12 @@ public class DockableFrameBuilder {
         }
         dockableFrame.setFrameIcon((icon != null) ? icon : ICON_UNKNOWN_PATTERN);
 
-        // Use preferred size of component as much as possible
-        final Dimension preferredSize = component.getPreferredSize();
-        dockableFrame.setAutohideWidth(preferredSize.width);
-        dockableFrame.setDockedWidth(preferredSize.width);
-        dockableFrame.setDockedHeight(preferredSize.height);
-        dockableFrame.setUndockedBounds(new Rectangle(-1, -1, preferredSize.width, preferredSize.height));
-
-        // Make hidable, but don't display hide button, so incidental panels can
-        // be hidden on the fly
-        dockableFrame.setHidable(true);
-        dockableFrame.setAvailableButtons(BUTTON_FLOATING | BUTTON_AUTOHIDE | BUTTON_HIDE_AUTOHIDE);
-        dockableFrame.setShowContextMenu(false); // Disable the context menu because it contains the Close option with no way to hide it
-
-        // Initial location of panel
-        dockableFrame.setInitMode(DockContext.STATE_FRAMEDOCKED);
-        dockableFrame.setInitSide(side);
-        dockableFrame.setInitIndex(index);
-
-        // Other flags
-        dockableFrame.setAutohideWhenActive(true);
-        dockableFrame.setMaximizable(false);
-
         //Help key
         dockableFrame.putClientProperty(App.KEY_HELP_KEY, "Panel/" + id);
         return dockableFrame;
     }
 
-    private final String title;
-    private final int side, index;
+    private final String title, group;
     private final Component component;
 
     private String id;
@@ -150,6 +172,7 @@ public class DockableFrameBuilder {
     private Icon icon;
     private int margin = 2;
     private boolean scrollable;
+    private String description, summary, category;
 
     private static Icon findIcon(Container container) {
         if (container instanceof JComponent) {

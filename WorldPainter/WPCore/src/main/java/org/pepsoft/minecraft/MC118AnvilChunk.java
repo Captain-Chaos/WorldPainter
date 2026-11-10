@@ -241,6 +241,12 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
         setBoolean(REGION, TAG_IS_LIGHT_ON_, lightOn);
         setLong(REGION, TAG_INHABITED_TIME, inhabitedTime);
         setList(REGION, TAG_FLUID_TICKS_, CompoundTag.class, fluidTicks);
+        if (blendWithGeneratedLand) {
+            // As Minecraft marks the chunks of worlds made before 1.18, over the whole height of the chunk
+            setMap(REGION, TAG_BLENDING_DATA, ImmutableMap.of(
+                    TAG_MIN_SECTION, new IntTag(TAG_MIN_SECTION, -undergroundSections),
+                    TAG_MAX_SECTION, new IntTag(TAG_MAX_SECTION, maxHeight >> 4)));
+        }
 
         if (extraTags != null) {
             extraTags.forEach((type, tags) -> tags.forEach((name, tag) -> setTag(type, name, tag)));
@@ -782,6 +788,16 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
     final List<Entity> entities;
     final List<TileEntity> blockEntities;
     final Map<String, long[]> heightMaps;
+    /**
+     * Have Minecraft blend the land it generates next to this chunk into it, as it does for the chunks of worlds made
+     * before 1.18: it works out the height of the land along the edges of the chunk, and makes the new land meet it
+     * smoothly over a few chunks, instead of in a cliff. Understood by Minecraft 1.19 and later, in the Overworld.
+     */
+    public void setBlendWithGeneratedLand(boolean blendWithGeneratedLand) {
+        this.blendWithGeneratedLand = blendWithGeneratedLand;
+    }
+
+    private boolean blendWithGeneratedLand;
     final List<CompoundTag> fluidTicks = new ArrayList<>();
     final Map<DataType, Map<String, Tag>> extraTags;
     final Integer inputDataVersion;
@@ -791,6 +807,7 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
     String status;
 
     public static final int LIGHT_ARRAY_SIZE = 2048;
+    private static final String TAG_BLENDING_DATA = "blending_data", TAG_MIN_SECTION = "min_section", TAG_MAX_SECTION = "max_section";
     private static final Random RANDOM = new Random();
     private static final Map<DataType, Set<String>> KNOWN_TAGS = ImmutableMap.of(
             REGION, ImmutableSet.of(TAG_DATA_VERSION, TAG_SECTIONS_, TAG_HEIGHT_MAPS, TAG_BLOCK_ENTITIES_, TAG_LAST_UPDATE, TAG_X_POS_, TAG_Z_POS_, TAG_STATUS, TAG_IS_LIGHT_ON_, TAG_INHABITED_TIME, TAG_FLUID_TICKS_),
@@ -808,7 +825,9 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
                 if (blockStatesTag == null) {
                     throw new IncompleteSectionException("block_states tag missing");
                 }
-                List<CompoundTag> paletteList = ((ListTag<CompoundTag>) blockStatesTag.getTag(TAG_PALETTE_)).getValue();
+                // (Minecraft 26.1 and later write blocks without properties as just their names, so the entries are
+                // not all compounds)
+                List<? extends Tag> paletteList = ((ListTag<? extends Tag>) blockStatesTag.getTag(TAG_PALETTE_)).getValue();
                 if (paletteList != null) {
                     final Material[] palette = new Material[paletteList.size()];
                     for (int i = 0; i < palette.length; i++) {
@@ -830,11 +849,11 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
 
                 final CompoundTag biomesTag = (CompoundTag) getTag(TAG_BIOMES_);
                 if (biomesTag != null) {
-                    List<StringTag> biomesPaletteList = ((ListTag<StringTag>) biomesTag.getTag(TAG_PALETTE_)).getValue();
+                    List<? extends Tag> biomesPaletteList = ((ListTag<? extends Tag>) biomesTag.getTag(TAG_PALETTE_)).getValue();
                     if (biomesPaletteList != null) {
                         final String[] palette = new String[biomesPaletteList.size()];
                         for (int i = 0; i < palette.length; i++) {
-                            palette[i] = biomesPaletteList.get(i).getValue().intern();
+                            palette[i] = PaletteEntries.getString(biomesPaletteList.get(i)).intern();
                         }
                         final LongArrayTag biomeDataTag = (LongArrayTag) biomesTag.getTag(TAG_DATA_);
                         if (biomeDataTag != null) {
@@ -945,28 +964,8 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
             throw new IOException("MC118AnvilChunk.Section is not serializable");
         }
 
-        private Material getMaterial(List<CompoundTag> palette, int index) {
-            final CompoundTag blockSpecTag = palette.get(index);
-            final String name = ((StringTag) blockSpecTag.getTag(TAG_NAME)).getValue();
-            final CompoundTag propertiesTag = (CompoundTag) blockSpecTag.getTag(TAG_PROPERTIES);
-            if (name.equals(MC_AIR) && propertiesTag == null) {
-                return null;
-            }
-            final Map<String, String> properties;
-            if (propertiesTag != null) {
-                properties = new HashMap<>();
-                for (Map.Entry<String, Tag> entry : propertiesTag.getValue().entrySet()) {
-                    final Tag tag = entry.getValue();
-                    if (tag instanceof StringTag) {
-                        properties.put(entry.getKey(), ((StringTag) tag).getValue());
-                    } else {
-                        logger.warn("Ignoring non-vanilla material property tag {} of unsupported type {}", entry.getKey(), tag.getClass().getSimpleName());
-                    }
-                }
-            } else {
-                properties = null;
-            }
-            return Material.get(name, properties);
+        private Material getMaterial(List<? extends Tag> palette, int index) {
+            return PaletteEntries.getMaterial(palette.get(index), true);
         }
 
         @NotNull

@@ -9,8 +9,6 @@ import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.joran.JoranConfigurator;
 import ch.qos.logback.core.joran.spi.JoranException;
 import ch.qos.logback.core.util.StatusPrinter;
-import com.jidesoft.plaf.LookAndFeelFactory;
-import com.jidesoft.utils.Lm;
 import org.intellij.lang.annotations.Language;
 import org.pepsoft.util.*;
 import org.pepsoft.util.plugins.PluginManager;
@@ -21,6 +19,7 @@ import org.pepsoft.worldpainter.plugins.PlatformManager;
 import org.pepsoft.worldpainter.plugins.Plugin;
 import org.pepsoft.worldpainter.plugins.WPPluginManager;
 import org.pepsoft.worldpainter.util.BetterAction;
+import org.pepsoft.worldpainter.util.ThemeUtils;
 import org.pepsoft.worldpainter.vo.EventVO;
 import org.slf4j.LoggerFactory;
 import org.slf4j.bridge.SLF4JBridgeHandler;
@@ -82,10 +81,10 @@ public class Main {
         if (SystemUtils.isMac()) {
             // Use the Mac style top of screen menu bar
             System.setProperty("apple.laf.useScreenMenuBar", "true");
+            // Use the application name in the menu bar and follow the system light/dark appearance for window title bars
+            System.setProperty("apple.awt.application.name", "WorldPainter");
+            System.setProperty("apple.awt.application.appearance", "system");
         }
-        // Work around a bug in the JIDE Docking Framework which otherwise causes duplicate mouse events on focus
-        // switches resulting in uncommanded edits
-        System.setProperty("docking.focusWorkaround1", "true");
         // Disable Java2D's automatic UI scaling, as it does not do a good job with the editor view; we want to do it
         // ourselves
         System.setProperty("sun.java2d.uiScale.enabled", "false");
@@ -105,9 +104,9 @@ public class Main {
             System.setProperty("org.pepsoft.worldpainter.safeMode", "true");
             System.setProperty("org.pepsoft.util.GUIUtils.disableScaling", "true");
         }
-        if (Version.isSnapshot()) {
-            System.setProperty("org.pepsoft.snapshotVersion", "true");
-        }
+        // Keep the preferences which are stored outside the configuration apart from those of the original
+        // WorldPainter; the libraries put them under the same prefix as those of a snapshot
+        System.setProperty("org.pepsoft.snapshotVersion", "true");
 
         // Use a file lock to make sure only one instance is running with autosave enabled
         File configDir = Configuration.getConfigDir();
@@ -186,14 +185,13 @@ public class Main {
 
         // If the config file does not exist, also reset the persistent settings that are not stored in that, since the
         // user may be trying to reset the configuration
-        final boolean snapshot = Version.isSnapshot();
         if (! Configuration.getConfigFile().isFile()) {
             try {
                 Preferences prefs = Preferences.userNodeForPackage(Main.class);
-                prefs.remove((snapshot ? "snapshot." : "") + "accelerationType");
+                prefs.remove(PREFS_PREFIX + "accelerationType");
                 prefs.flush();
                 prefs = Preferences.userNodeForPackage(GUIUtils.class);
-                prefs.remove((snapshot ? "snapshot." : "") + "manualUIScale");
+                prefs.remove(PREFS_PREFIX + "manualUIScale");
                 prefs.flush();
             } catch (BackingStoreException e) {
                 logger.error("Error resetting user preferences", e);
@@ -203,7 +201,7 @@ public class Main {
         // Set the acceleration mode. For some reason we don't fully understand, loading the Configuration from disk
         // initialises Java2D, so we have to do this *before* then.
         AccelerationType accelerationType;
-        String accelTypeName = Preferences.userNodeForPackage(Main.class).get((snapshot ? "snapshot." : "") + "accelerationType", null);
+        String accelTypeName = Preferences.userNodeForPackage(Main.class).get(PREFS_PREFIX + "accelerationType", null);
         if (accelTypeName != null) {
             accelerationType = AccelerationType.valueOf(accelTypeName);
         } else {
@@ -379,10 +377,10 @@ public class Main {
                     // Store the acceleration type and manual GUI scale separately, because we need them before we can
                     // load the config:
                     Preferences prefs = Preferences.userNodeForPackage(Main.class);
-                    prefs.put((snapshot ? "snapshot." : "") + "accelerationType", config.getAccelerationType().name());
+                    prefs.put(PREFS_PREFIX + "accelerationType", config.getAccelerationType().name());
                     prefs.flush();
                     prefs = Preferences.userNodeForPackage(GUIUtils.class);
-                    prefs.putFloat((snapshot ? "snapshot." : "") + "manualUIScale", config.getUiScale());
+                    prefs.putFloat(PREFS_PREFIX + "manualUIScale", config.getUiScale());
                     prefs.flush();
                 } catch (IOException e) {
                     logger.error("I/O error saving configuration", e);
@@ -422,19 +420,7 @@ public class Main {
             world = null;
         }
 
-        // Install JIDE licence, if present
-        InputStream in = ClassLoader.getSystemResourceAsStream("jide_licence.properties");
-        if (in != null) {
-            try {
-                Properties jideLicenceProps = new Properties();
-                jideLicenceProps.load(in);
-                Lm.verifyLicense(jideLicenceProps.getProperty("companyName"), jideLicenceProps.getProperty("projectName"), jideLicenceProps.getProperty("licenceKey"));
-            } finally {
-                in.close();
-            }
-        }
-
-        final Configuration.LookAndFeel lookAndFeel = (config.getLookAndFeel() != null) ? config.getLookAndFeel() : Configuration.LookAndFeel.SYSTEM;
+        final Configuration.LookAndFeel lookAndFeel = (config.getLookAndFeel() != null) ? config.getLookAndFeel() : Configuration.LookAndFeel.MODERN_AUTO;
         SwingUtilities.invokeLater(() -> {
             Configuration myConfig = Configuration.getInstance();
             if (myConfig.isSafeMode()) {
@@ -443,46 +429,24 @@ public class Main {
             } else {
                 // Install configured look and feel
                 try {
-                    String laf;
-                    switch (lookAndFeel) {
-                        case SYSTEM:
-                            laf = UIManager.getSystemLookAndFeelClassName();
-                            break;
-                        case METAL:
-                            laf = "javax.swing.plaf.metal.MetalLookAndFeel";
-                            break;
-                        case NIMBUS:
-                            laf = "javax.swing.plaf.nimbus.NimbusLookAndFeel";
-                            break;
-                        case DARK_METAL:
-                            laf = "org.netbeans.swing.laf.dark.DarkMetalLookAndFeel";
-                            IconUtils.setTheme("dark_metal");
-                            break;
-                        case DARK_NIMBUS:
-                            laf = "org.netbeans.swing.laf.dark.DarkNimbusLookAndFeel";
-                            IconUtils.setTheme("dark_nimbus");
-                            break;
-                        default:
-                            throw new InternalError();
+                    logger.debug("Installing look and feel: " + lookAndFeel);
+                    ThemeUtils.installLookAndFeel(lookAndFeel, getUIScale());
+                    if (ThemeUtils.isDarkTheme()) {
+                        // Use the light-on-dark icons
+                        IconUtils.setTheme("dark_metal");
                     }
-                    logger.debug("Installing look and feel: " + laf);
-                    UIManager.setLookAndFeel(laf);
-                    LookAndFeelFactory.installJideExtension();
-                    if (((lookAndFeel == Configuration.LookAndFeel.DARK_METAL)
-                            || (lookAndFeel == Configuration.LookAndFeel.DARK_NIMBUS))) {
-                        // Patch some things to make dark themes look better
-                        VoidRenderer.setColour(UIManager.getColor("Panel.background").getRGB());
-                        if (lookAndFeel == Configuration.LookAndFeel.DARK_METAL) {
-                            UIManager.put("ContentContainer.background", UIManager.getColor("desktop"));
-                            UIManager.put("JideTabbedPane.foreground", new Color(222, 222, 222));
-                        }
+                    if (ThemeUtils.isModernTheme()) {
+                        // Show the canvas background through the void
+                        VoidRenderer.setColour(ThemeUtils.getCanvasBackground().getRGB() & 0xffffff);
+                    } else if (ThemeUtils.isDarkTheme()) {
+                        VoidRenderer.setColour(UIManager.getColor("Panel.background").getRGB() & 0xffffff);
                     }
-                } catch (ClassNotFoundException | InstantiationException | IllegalAccessException | UnsupportedLookAndFeelException e) {
+                } catch (RuntimeException e) {
                     logger.warn("Could not install selected look and feel", e);
                 }
 
-                if (getUIScale() != 1.0f) {
-                    // Scale the look and feel to the UI
+                if ((getUIScale() != 1.0f) && (! ThemeUtils.isModernTheme())) {
+                    // Scale the look and feel to the UI (the modern themes scale themselves)
                     GUIUtils.scaleLookAndFeel(getUIScale());
                 }
             }
@@ -491,6 +455,10 @@ public class Main {
             UIManager.put("Slider.paintValue", Boolean.FALSE);
 
             final App app = App.getInstance();
+            if (Taskbar.isTaskbarSupported() && Taskbar.getTaskbar().isSupported(Taskbar.Feature.ICON_IMAGE)) {
+                // Show the application icon in the Dock when not running as a packaged application
+                Taskbar.getTaskbar().setIconImage(App.ICON);
+            }
             app.setVisible(true);
             // Swing quirk:
             if (myConfig.isMaximised() && (System.getProperty("org.pepsoft.worldpainter.size") == null)) {
@@ -572,6 +540,11 @@ public class Main {
             "<p>Please report bugs on GitHub: https://github.com/Captain-Chaos/WorldPainter" +
             "<p>Type \"I understand\" below to proceed with testing the next release of WorldPainter:</p></html>";
     private static final String SNAPSHOT_MESSAGE_KEY = "org.pepsoft.worldpainter.snapshotWarning";
+
+    /**
+     * The prefix of the keys of the preferences which are stored outside the configuration.
+     */
+    static final String PREFS_PREFIX = "snapshot.";
 
     private static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(Main.class);
 

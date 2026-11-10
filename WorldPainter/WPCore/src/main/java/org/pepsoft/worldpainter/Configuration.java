@@ -1174,9 +1174,11 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     public static synchronized Configuration load() throws IOException, ClassNotFoundException {
         File configFile = getConfigFile();
         if (! configFile.isFile()) {
-            File oldConfigFile = new File(System.getProperty("user.home"), ".worldpainter/config");
-            if (oldConfigFile.isFile()) {
-                migrateConfiguration();
+            // Before it had a version of its own the modernised fork ran as a snapshot, so bring its settings along.
+            // The settings of the original WorldPainter are left alone, since it may still be installed and in use
+            final File snapshotConfigDir = getConfigDir("snapshot");
+            if (new File(snapshotConfigDir, "config").isFile() && (! snapshotConfigDir.equals(configFile.getParentFile()))) {
+                copyConfiguration(snapshotConfigDir, configFile.getParentFile());
             }
         }
         if (configFile.isFile()) {
@@ -1188,7 +1190,12 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     }
 
     public static synchronized Configuration load(File configFile) throws IOException, ClassNotFoundException {
-        try (ObjectInputStream in = new ObjectInputStream(new FileInputStream(configFile))) {
+        try (ObjectInputStream in = new ObjectInputStream(new FileInputStream(configFile)) {
+            @Override
+            protected ObjectStreamClass readClassDescriptor() throws IOException, ClassNotFoundException {
+                return WorldIO.tolerate(super.readClassDescriptor());
+            }
+        }) {
             return (Configuration) in.readObject();
         }
     }
@@ -1209,9 +1216,23 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
                 classifier = null;
             }
         }
-        if ((classifier == null) && Version.isSnapshot()) {
-            classifier = "snapshot";
+        if (classifier == null) {
+            // The modernised fork keeps its settings apart from those of the original WorldPainter, which may be
+            // installed alongside it
+            classifier = DEFAULT_CLASSIFIER;
         }
+        return getConfigDir(classifier);
+    }
+
+    /**
+     * The folder in which the original WorldPainter keeps its settings (and its custom brushes), next to which the
+     * modernised fork keeps its own.
+     */
+    public static File getOriginalConfigDir() {
+        return getConfigDir(null);
+    }
+
+    private static File getConfigDir(String classifier) {
         if (SystemUtils.isMac()) {
             return new File(System.getProperty("user.home"), "Library/Application Support/WorldPainter" + ((classifier != null) ? (" [" + classifier.toUpperCase() + "]") : ""));
         } else if (SystemUtils.isWindows()) {
@@ -1232,16 +1253,17 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
         return new File(getConfigDir(), "config");
     }
     
-    private static void migrateConfiguration() throws IOException {
-        File newConfigDir = getConfigDir();
-        File oldConfigDir = new File(System.getProperty("user.home"), ".worldpainter");
-        logger.info("Configuration found in old location (" + oldConfigDir + "); migrating it to new location (" + newConfigDir + ")");
+    private static void copyConfiguration(File oldConfigDir, File newConfigDir) throws IOException {
+        logger.info("Configuration found in " + oldConfigDir + "; copying it to " + newConfigDir);
+        newConfigDir.mkdirs();
         File[] oldContents = oldConfigDir.listFiles((dir, name) -> {
-            // Skip log files, since the new log file is already open in the
-            // new location
-            return ! name.startsWith("logfile");
+            // Skip log files, since the new log file is already open in the new location, and the autosaves and the
+            // session lock of the old installation
+            return ! (name.startsWith("logfile") || name.startsWith("autosave") || name.equals("wpsession.lock"));
         });
-        //noinspection ConstantConditions // This method is only invoked when oldContents in fact exists
+        if (oldContents == null) {
+            return;
+        }
         for (File oldFile: oldContents) {
             if (oldFile.isDirectory()) {
                 FileUtils.copyDir(oldFile, new File(newConfigDir, oldFile.getName()));
@@ -1251,7 +1273,6 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
                 logger.warn("Directory entry encountered which was neither file nor directory: " + oldFile);
             }
         }
-        FileUtils.deleteDir(oldConfigDir);
     }
 
     private Rectangle windowBounds;
@@ -1348,13 +1369,18 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     private static final long serialVersionUID = 2011041801L;
     private static final int CIRCULAR_WORLD = -1;
     private static final int CURRENT_VERSION = 27;
+    private static final String DEFAULT_CLASSIFIER = "modernised";
 
     public static final String ADVANCED_SETTING_PREFIX = "org.pepsoft.worldpainter";
     public static final Platform DEFAULT_PLATFORM = JAVA_ANVIL_26_1;
 
     public enum DonationStatus {DONATED, NO_THANK_YOU}
     
-    public enum LookAndFeel {SYSTEM, METAL, NIMBUS, DARK_METAL, DARK_NIMBUS}
+    /**
+     * The visual theme. The Modern, Classic and Glass themes come in a light and a dark variant, or follow the system.
+     * The others are no longer offered, and are mapped to the Classic theme.
+     */
+    public enum LookAndFeel {SYSTEM, METAL, NIMBUS, DARK_METAL, DARK_NIMBUS, MODERN_LIGHT, MODERN_DARK, MODERN_AUTO, CLASSIC_LIGHT, CLASSIC_DARK, CLASSIC_AUTO, GLASS_LIGHT, GLASS_DARK, GLASS_AUTO, TACTILE_LIGHT, TACTILE_DARK, TACTILE_AUTO}
 
     public enum OverlayType {SCALE_ON_LOAD, OPTIMISE_ON_LOAD, SCALE_ON_PAINT}
 
