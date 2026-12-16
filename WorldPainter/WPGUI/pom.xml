@@ -48,29 +48,19 @@
             <!--<artifactId>jide-oss</artifactId>-->
             <!--<version>${jide.version}</version>-->
         <!--</dependency>-->
+
         <dependency>
-            <!-- Commercial product; you will need to download the evaluation version, or obtain a license to use JIDE
-                 (an open source license is free). -->
-            <groupId>com.jidesoft</groupId>
-            <artifactId>jide-common</artifactId>
-            <version>${jide.version}</version>
+            <groupId>io.github.andrewauclair</groupId>
+            <artifactId>modern-docking-api</artifactId>
+            <version>1.4.9</version>
         </dependency>
+
         <dependency>
-            <!-- Commercial product; you will need to download the evaluation version, or obtain a license to use JIDE
-                 (an open source license is free). -->
-            <groupId>com.jidesoft</groupId>
-            <artifactId>jide-dock</artifactId>
-            <version>${jide.version}</version>
+            <groupId>io.github.andrewauclair</groupId>
+            <artifactId>modern-docking-single-app</artifactId>
+            <version>1.4.9</version>
         </dependency>
-        <dependency>
-            <!-- Commercial product; you will need to download the evaluation version, or obtain a license to use JIDE
-                 (an open source license is free). This module is only necessary on Linux, to make the GTK look and feel
-                 work correctly. -->
-            <groupId>com.jidesoft</groupId>
-            <artifactId>jide-plaf-jdk7</artifactId>
-            <version>${jide.version}</version>
-            <scope>runtime</scope>
-        </dependency>
+
         <dependency>
             <!-- Not in Maven central; here it comes from the worldpainter-private repo. -->
             <groupId>org.netbeans.swing</groupId>

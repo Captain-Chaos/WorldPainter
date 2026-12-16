@@ -29,7 +29,7 @@ import java.text.NumberFormat;
 import java.util.List;
 import java.util.*;
 
-import static org.pepsoft.worldpainter.App.INT_NUMBER_FORMAT;
+import static org.pepsoft.worldpainter.App.*;
 import static org.pepsoft.worldpainter.Constants.*;
 import static org.pepsoft.worldpainter.biomeschemes.Minecraft1_7Biomes.BIOME_PLAINS;
 
@@ -54,6 +54,8 @@ public class InfoPanel extends javax.swing.JPanel implements MouseMotionListener
         jTable1.setDefaultRenderer(Layer.class, new LayerTableCellRenderer());
         jTable1.setDefaultRenderer(LayerTableModel.InfoRow.class, new InfoRowTableCellRenderer(biomeHelper));
         jTable1.getColumnModel().getColumn(1).setPreferredWidth(25);
+
+        putClientProperty(KEY_ICON, ICON_INFORMATION);
 
         addHierarchyListener(e -> {
             if (isShowing()) {
@@ -469,6 +471,7 @@ public class InfoPanel extends javax.swing.JPanel implements MouseMotionListener
 
     private static final Set<Layer> HIDDEN_LAYERS = ImmutableSet.<Layer>builder().addAll(SYSTEM_LAYERS).add(Biome.INSTANCE).build();
     private static final Icon ICON_BLANK = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/transparent.png");
+    private static final Icon ICON_INFORMATION = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/information.png");
     private static final Logger logger = LoggerFactory.getLogger(InfoPanel.class);
 
     static class LayerTableModel implements TableModel {

@@ -5,8 +5,13 @@
 
 package org.pepsoft.worldpainter;
 
-import com.jidesoft.docking.*;
-import com.jidesoft.swing.JideLabel;
+import io.github.andrewauclair.moderndocking.Dockable;
+import io.github.andrewauclair.moderndocking.DockingRegion;
+import io.github.andrewauclair.moderndocking.api.DockingAPI;
+import io.github.andrewauclair.moderndocking.app.Docking;
+import io.github.andrewauclair.moderndocking.app.RootDockingPanel;
+import io.github.andrewauclair.moderndocking.layouts.ApplicationLayout;
+import io.github.andrewauclair.moderndocking.settings.Settings;
 import org.jetbrains.annotations.NonNls;
 import org.jetbrains.annotations.Nullable;
 import org.pepsoft.minecraft.Direction;
@@ -47,6 +52,7 @@ import org.pepsoft.worldpainter.painting.Paint;
 import org.pepsoft.worldpainter.painting.PaintFactory;
 import org.pepsoft.worldpainter.painting.TerrainPaint;
 import org.pepsoft.worldpainter.palettes.Palette;
+import org.pepsoft.worldpainter.palettes.PaletteDockable;
 import org.pepsoft.worldpainter.panels.BrushOptions;
 import org.pepsoft.worldpainter.panels.DefaultFilter;
 import org.pepsoft.worldpainter.panels.InfoPanel;
@@ -91,12 +97,9 @@ import java.util.List;
 import java.util.function.Function;
 import java.util.zip.GZIPInputStream;
 
-import static com.jidesoft.docking.DockContext.DOCK_SIDE_EAST;
-import static com.jidesoft.docking.DockContext.DOCK_SIDE_WEST;
 import static java.awt.Color.BLACK;
 import static java.awt.Color.WHITE;
 import static java.awt.GridBagConstraints.HORIZONTAL;
-import static java.awt.event.ComponentEvent.COMPONENT_RESIZED;
 import static java.awt.event.KeyEvent.*;
 import static java.lang.Math.round;
 import static java.util.Arrays.asList;
@@ -143,7 +146,10 @@ import static org.pepsoft.worldpainter.util.BiomeUtils.getBiomeScheme;
 @SuppressWarnings("MagicConstant")
 public final class App extends JFrame implements BrushControl,
         BiomesViewerFrame.SeedListener, BrushOptions.Listener, CustomBiomeListener,
-        DockableHolder, PropertyChangeListener, Dimension.Listener, Tile.Listener, MapDragControl {
+        PropertyChangeListener, Dimension.Listener, Tile.Listener, MapDragControl {
+
+    private byte[] initialDockingLayout;
+
     private App() {
         super((mode == Mode.WORLDPAINTER) ? "WorldPainter" : "MinecraftMapEditor"); // NOI18N
 
@@ -465,8 +471,20 @@ public final class App extends JFrame implements BrushControl,
             if (layoutData == null) {
                 layoutData = new HashMap<>();
             }
-            layoutData.put(this.dimension.getId().toString(), dockingManager.getLayoutRawData());
-            config.setJideLayoutData(layoutData);
+
+            try {
+                DockingAPI docking = Docking.getSingleInstance();
+                ApplicationLayout layout = docking.getDockingState().getApplicationLayout();
+
+                ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+                docking.getLayoutPersistence().saveLayoutToOutputStream(outputStream, layout);
+
+                layoutData.put(this.dimension.getId().toString(), outputStream.toByteArray());
+                config.setJideLayoutData(layoutData);
+            } catch (Exception e) {
+                logger.error("Could not save docking layout", e);
+            }
+
 
             // Remove the existing custom object layers and save the list of custom layers to the dimension to preserve
             // layers which aren't currently in use
@@ -495,7 +513,8 @@ public final class App extends JFrame implements BrushControl,
                             visibleLayersChanged = true;
                         }
                     }
-                    dockingManager.removeFrame(palette.getDockableFrame().getKey());
+                    Docking.undock(palette.getDockable());
+                    Docking.deregisterDockable(palette.getDockable());
                 }
                 if (visibleLayersChanged) {
                     updateLayerVisibility();
@@ -675,10 +694,16 @@ public final class App extends JFrame implements BrushControl,
             final Map<String, byte[]> layoutData = config.getJideLayoutData();
             final String key = dimension.getId().toString();
             if ((layoutData != null) && layoutData.containsKey(key)) {
-                dockingManager.loadLayoutFrom(new ByteArrayInputStream(layoutData.get(key)));
-                // This works around a bug in JIDE that otherwise causes painting to be shifted if this resulted in
-                // resized docks:
-                view.componentResized(new ComponentEvent(view, COMPONENT_RESIZED));
+                try {
+                    DockingAPI docking = Docking.getSingleInstance();
+                    ApplicationLayout layout = docking.getLayoutPersistence()
+                            .loadApplicationLayoutFromInputStream(
+                                    new ByteArrayInputStream(layoutData.get(key)));
+                    docking.getDockingState().restoreApplicationLayout(layout);
+
+                } catch (Exception e) {
+                    logger.error("Could not restore docking layout for dimension " + key, e);
+                }
             }
 
             if (! refreshTerrainMode()) {
@@ -1112,9 +1137,9 @@ public final class App extends JFrame implements BrushControl,
                     // Make sure that the dock the button is on is showing:
                     Component parent = button.getParent();
                     while (parent != null) {
-                        if (parent instanceof DockableFrame) {
+                        if (parent instanceof PaletteDockable) {
                             if (! parent.isShowing()) {
-                                dockingManager.showFrame(((DockableFrame) parent).getKey());
+                                PaletteDockable paletteDockable = (PaletteDockable) parent;
                             }
                             break;
                         }
@@ -1131,9 +1156,7 @@ public final class App extends JFrame implements BrushControl,
             // biomes panel
             if (paintId.startsWith("Layer/Biome/")) {
                 biomesPanel.selectBiome(Integer.parseInt(paintId.substring(12)));
-                if (! biomesPanelFrame.isShowing()) {
-                    dockingManager.showFrame("biomes");
-                }
+                Docking.display(biomesDockable);
                 return;
             }
         }
@@ -1838,13 +1861,6 @@ public final class App extends JFrame implements BrushControl,
             }, NOT_CANCELABLE);
         }
     }
-    
-    // DockableHolder
-
-    @Override
-    public DockingManager getDockingManager() {
-        return dockingManager;
-    }
 
     // JFrame
 
@@ -1904,7 +1920,11 @@ public final class App extends JFrame implements BrushControl,
         Terrain.setCustomMaterial(index, customMaterial);
 
         if (customTerrainPanel == null) {
-            dockingManager.addFrame(new DockableFrameBuilder(createCustomTerrainPanel(), "Custom Terrain", DOCK_SIDE_WEST, 3).withId("customTerrain").scrollable().build());
+
+            DockablePanel customTerrainDockable = DockablePanel.builder(this, createCustomTerrainPanel(),
+                    "customTerrain", "Custom Terrain").build();
+
+            Docking.dock(customTerrainDockable, toolSettingsDockable, DockingRegion.CENTER);
         }
 
         JToggleButton newButton = createTerrainButton(Terrain.getCustomTerrain(index));
@@ -1924,7 +1944,7 @@ public final class App extends JFrame implements BrushControl,
                 paintChanged();
             };
             paintUpdater.updatePaint();
-            dockingManager.activateFrame("customTerrain");
+            Docking.display("customTerrain");
         }
     }
 
@@ -2260,7 +2280,7 @@ public final class App extends JFrame implements BrushControl,
                 return false;
             }
 
-            // Normalise the filename
+            // Normalize the filename
             String name = file.getName();
             name = name.trim();
             if (name.isEmpty()) {
@@ -2298,7 +2318,7 @@ public final class App extends JFrame implements BrushControl,
                 }
             }
 
-            logger.info("Saving world " + world.getName() + " to " + file.getAbsolutePath());
+            logger.info("Saving world {} to {}", world.getName(), file.getAbsolutePath());
 
             saveCustomMaterials();
             saveCustomBiomes();
@@ -2360,8 +2380,19 @@ public final class App extends JFrame implements BrushControl,
                         if (layoutData == null) {
                             layoutData = new HashMap<>();
                         }
-                        layoutData.put(dimension.getId().toString(), dockingManager.getLayoutRawData());
-                        config.setJideLayoutData(layoutData);
+
+                        try {
+                            DockingAPI docking = Docking.getSingleInstance();
+                            ApplicationLayout layout = docking.getDockingState().getApplicationLayout();
+
+                            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+                            docking.getLayoutPersistence().saveLayoutToOutputStream(outputStream, layout);
+
+                            layoutData.put(dimension.getId().toString(), outputStream.toByteArray());
+                            config.setJideLayoutData(layoutData);
+                        } catch (Exception e) {
+                            logger.error("Could not save docking layout", e);
+                        }
 
                         return null;
                     } catch (IOException e) {
@@ -2700,65 +2731,105 @@ public final class App extends JFrame implements BrushControl,
         glassPane.setVisible(true);
         TiledImageViewerContainer viewContainer = new TiledImageViewerContainer(privateRootPane);
 
-        // Set up docking framework
-        JPanel contentContainer = new JPanel(new BorderLayout());
-        getContentPane().add(contentContainer, BorderLayout.CENTER);
-        dockingManager = new DefaultDockingManager(this, contentContainer);
-        if (SystemUtils.isLinux()) {
-            // On Linux, at least in the GTK look and feel, the default
-            // (whatever it is) doesn't work; nothing is displayed
-            dockingManager.setOutlineMode(DockingManager.MIX_OUTLINE_MODE);
-        }
-        dockingManager.setGroupAllowedOnSidePane(false);
-        dockingManager.setTabbedPaneCustomizer(tabbedPane -> tabbedPane.setTabPlacement(JTabbedPane.LEFT));
-        // Stop JIDE from swallowing the Esc key
-        dockingManager.getMainContainer().unregisterKeyboardAction(getKeyStroke(VK_ESCAPE, 0));
-        Workspace workspace = dockingManager.getWorkspace();
-        workspace.setLayout(new BorderLayout());
-        workspace.add(viewContainer, BorderLayout.CENTER);
+        // Initialize Modern Docking
+        Docking.initialize(this);
 
+        RootDockingPanel rootDockingPanel = new RootDockingPanel(this);
+        getContentPane().add(rootDockingPanel, BorderLayout.CENTER);
+
+        canvasDockable = DockablePanel.builder(this, viewContainer,
+                "worldPainterCanvas", "World").expand().hideHeader().isClosable(false).isFloatingAllowed(false).build();
+
+        Docking.dock(canvasDockable, this);
         setJMenuBar(createMenuBar());
-        
-        getContentPane().add(createToolBar(), BorderLayout.NORTH);
 
+        getContentPane().add(createToolBar(), BorderLayout.NORTH);
         getContentPane().add(createStatusBar(), BorderLayout.SOUTH);
 
         scrollController.install();
+        Settings.setActiveHighlighterEnabled(false);
 
-        dockingManager.addFrame(new DockableFrameBuilder(createToolPanel(), "Tools", DOCK_SIDE_WEST, 1).build());
+        DockablePanel toolsDockable = DockablePanel.builder(this, createToolPanel(),
+                "tools", "Tools").build();
+        Docking.dock(toolsDockable, canvasDockable, DockingRegion.WEST, 0.2);
 
-        dockingManager.addFrame(new DockableFrameBuilder(createToolSettingsPanel(), "Tool Settings", DOCK_SIDE_WEST, 2).expand().scrollable().build());
+        toolSettingsDockable = DockablePanel.builder(this,createToolSettingsPanel(),
+                "toolSettings", "Tool Settings").expand().scrollable().build();
+        Docking.dock(toolSettingsDockable, toolsDockable, DockingRegion.SOUTH); // CENTER
 
-        dockingManager.addFrame(new DockableFrameBuilder(createLayerPanel(), "Layers", DOCK_SIDE_WEST, 3).build());
 
-        dockingManager.addFrame(new DockableFrameBuilder(createTerrainPanel(), "Terrain", DOCK_SIDE_WEST, 3).build());
+        layersDockable = DockablePanel.builder(this, createLayerPanel(),
+                "layers", "Layers").expand().build();
+        Docking.dock(layersDockable, toolSettingsDockable, DockingRegion.CENTER); // CENTER
 
-        biomesPanelFrame = new DockableFrameBuilder(createBiomesPanelContainer(), "Biomes", DOCK_SIDE_WEST, 3).scrollable().build();
-        dockingManager.addFrame(biomesPanelFrame);
 
-        dockingManager.addFrame(new DockableFrameBuilder(createAnnotationsPanel(), "Annotations", DOCK_SIDE_WEST, 3).build());
+        DockablePanel terrainDockable = DockablePanel.builder(this, createTerrainPanel(),
+                "terrain", "Terrain").expand().build();
+        Docking.dock(terrainDockable, toolSettingsDockable, DockingRegion.CENTER);
 
-        dockingManager.addFrame(new DockableFrameBuilder(createBrushPanel(), "Brushes", DOCK_SIDE_EAST, 1).build());
+        biomesDockable = DockablePanel.builder(this, createBiomesPanelContainer(),
+                "biomes", "Biomes").expand().build();
+        Docking.dock(biomesDockable, toolSettingsDockable, DockingRegion.CENTER);
+
+        DockablePanel annotationsDockable = DockablePanel.builder(this, createAnnotationsPanel(),
+                "annotations", "Annotations").expand().build();
+        Docking.dock(annotationsDockable, toolSettingsDockable, DockingRegion.CENTER);
+
+        brushesDockable = DockablePanel.builder(this, createBrushPanel(),
+                "brushes", "Brushes").build();
+        Docking.dock(brushesDockable, canvasDockable, DockingRegion.EAST, 0.2);
+
 
         if (customBrushes.containsKey(CUSTOM_BRUSHES_DEFAULT_TITLE)) {
-            dockingManager.addFrame(new DockableFrameBuilder(createCustomBrushPanel(CUSTOM_BRUSHES_DEFAULT_TITLE, customBrushes.get(CUSTOM_BRUSHES_DEFAULT_TITLE)), "Custom Brushes", DOCK_SIDE_EAST, 1).withId("customBrushesDefault").scrollable().build());
+            DockablePanel customBrushesDockable =
+                    DockablePanel.builder(this, createCustomBrushPanel(
+                                    CUSTOM_BRUSHES_DEFAULT_TITLE,
+                                    customBrushes.get(CUSTOM_BRUSHES_DEFAULT_TITLE)),
+                            "customBrushesDefault", CUSTOM_BRUSHES_DEFAULT_TITLE)
+                            .expand().build();
+            Docking.dock(customBrushesDockable, brushesDockable, DockingRegion.CENTER);
         }
-        for (Map.Entry<String, BrushGroup> entry: customBrushes.entrySet()) {
+
+        for (Map.Entry<String, BrushGroup> entry : customBrushes.entrySet()) {
             if (entry.getKey().equals(CUSTOM_BRUSHES_DEFAULT_TITLE)) {
                 continue;
             }
-            dockingManager.addFrame(new DockableFrameBuilder(createCustomBrushPanel(entry.getKey(), entry.getValue()), entry.getKey(), DOCK_SIDE_EAST, 1).withId("customBrushes." + entry.getKey()).scrollable().build());
+
+            DockablePanel customBrushDockable =
+                    DockablePanel.builder(this, createCustomBrushPanel(entry.getKey(), entry.getValue()),
+                            entry.getKey(), "customBrushes." + entry.getKey()).expand().build();
+            Docking.dock(customBrushDockable, brushesDockable, DockingRegion.CENTER);
         }
-        
-        dockingManager.addFrame(new DockableFrameBuilder(createBrushSettingsPanel(), "Brush Settings", DOCK_SIDE_EAST, 2).withId("brushSettings").build());
 
         infoPanel = createInfoPanel();
-        dockingManager.addFrame(new DockableFrameBuilder(infoPanel, "Info", DOCK_SIDE_EAST, 2).withId("infoPanel").expand().withIcon(loadScaledIcon("information")).build());
+        DockablePanel infoDockable = DockablePanel.builder(this, infoPanel,
+                "infoPanel", "Info").expand().build();
+        Docking.dock(infoDockable, brushesDockable, DockingRegion.SOUTH);
 
-        if (config.getDefaultJideLayoutData() != null) {
-            dockingManager.loadLayoutFrom(new ByteArrayInputStream(config.getDefaultJideLayoutData()));
-        } else {
-            dockingManager.resetToDefault();
+        DockablePanel brushSettingsDockable = DockablePanel.builder(this, createBrushSettingsPanel(),
+                "brushSettings", "Brush").expand().build();
+        Docking.dock(brushSettingsDockable, infoDockable, DockingRegion.CENTER);
+
+        Docking.bringToFront(layersDockable);
+        Docking.bringToFront(brushesDockable);
+
+        applyInitialLayoutSizes(() -> {
+            saveInitialDockingLayout();
+            loadSavedDockingLayout();
+        });
+
+        try {
+            DockingAPI docking = Docking.getSingleInstance();
+
+            ApplicationLayout layout = docking.getDockingState().getApplicationLayout();
+
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            docking.getLayoutPersistence().saveLayoutToOutputStream(outputStream, layout);
+
+            initialDockingLayout = outputStream.toByteArray();
+
+        } catch (Exception e) {
+            logger.error("Could not save initial docking layout", e);
         }
 
         MouseAdapter viewListener = new MouseAdapter() {
@@ -2822,11 +2893,11 @@ public final class App extends JFrame implements BrushControl,
 
         if (config.getShowCalloutCount() > 0) {
             BufferedImage callout = loadCallout("callout_1");
-            view.addOverlay("callout_1", 0, dockingManager.getFrame("tools"), callout);
+            view.addOverlay("callout_1", 0, toolsDockable, callout);
             callout = loadCallout("callout_2");
-            view.addOverlay("callout_2", -callout.getWidth(), dockingManager.getFrame("brushes"), callout);
+            view.addOverlay("callout_2", -callout.getWidth(), brushesDockable, callout);
             callout = loadCallout("callout_3");
-            view.addOverlay("callout_3", 0, dockingManager.getFrame("layers"), callout);
+            view.addOverlay("callout_3", 0, layersDockable, callout);
             config.setShowCalloutCount(config.getShowCalloutCount() - 1);
         }
 
@@ -2951,6 +3022,122 @@ public final class App extends JFrame implements BrushControl,
         }
     }
 
+    /**
+     * Captures the current docking layout and stores it in {@link #initialDockingLayout},
+     * so that it can be restored later when the user resets the workspace.
+     *
+     * <p>This should be called once the window has been displayed and the initial divider
+     * positions have been applied (see {@link #applyInitialLayoutSizes(Runnable)}), so that
+     * the snapshot contains meaningful sizes. If the layout cannot be serialised, the error
+     * is logged and {@code initialDockingLayout} is left unchanged.
+     */
+    private void saveInitialDockingLayout() {
+        try {
+            DockingAPI docking = Docking.getSingleInstance();
+            ApplicationLayout layout = docking.getDockingState().getApplicationLayout();
+
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            docking.getLayoutPersistence().saveLayoutToOutputStream(outputStream, layout);
+            initialDockingLayout = outputStream.toByteArray();
+        } catch (Exception e) {
+            logger.error("Could not save initial docking layout", e);
+        }
+    }
+
+    /**
+     * Restores the docking layout previously saved by the user in the
+     * {@link Configuration}, if there is one.
+     *
+     * <p>If no saved layout is present, this method does nothing. If the saved layout
+     * cannot be read or applied, the error is logged and the current layout is kept.
+     */
+    private void loadSavedDockingLayout() {
+        Configuration config = Configuration.getInstance();
+        if (config.getDefaultJideLayoutData() == null) {
+            return;
+        }
+        try {
+            DockingAPI docking = Docking.getSingleInstance();
+            ApplicationLayout layout = docking.getLayoutPersistence()
+                    .loadApplicationLayoutFromInputStream(
+                            new ByteArrayInputStream(config.getDefaultJideLayoutData()));
+            docking.getDockingState().restoreApplicationLayout(layout);
+        } catch (Exception e) {
+            logger.error("Could not load default docking layout", e);
+        }
+    }
+
+    /**
+     * Applies the default sizes of the docked panels: the right-hand column (containing
+     * the brushes dockable) is given a width of 250 pixels, scaled by the UI scale.
+     *
+     * <p>The sizes are applied asynchronously, as soon as the relevant split pane has a
+     * real size.
+     *
+     * @param afterApplied An optional callback to run after the sizes have been applied,
+     *                     or {@code null}. It is invoked later on the Event Dispatch
+     *                     Thread, once Swing has had a chance to apply the new divider
+     *                     position.
+     */
+    private void applyInitialLayoutSizes(Runnable afterApplied) {
+        setEastWidth(brushesDockable, Math.round(250 * getUIScale()), afterApplied);
+    }
+
+    /**
+     * Sets the width of the column containing the specified dockable, by moving the
+     * divider of the nearest enclosing horizontal split pane.
+     *
+     * <p>ModernDocking computes divider proportions before the window has its final size,
+     * so the position is set in pixels instead. If the split pane does not have a size
+     * yet, the operation is deferred until its first resize. The split pane's resize
+     * weight is set to {@code 1.0}, so that the left-hand component (the canvas) absorbs
+     * any later change of window size and the column keeps its width.
+     *
+     * <p>If the dockable is not inside a horizontal split pane, nothing happens and the
+     * callback is not invoked. The computed position is ignored if it would be zero or
+     * negative, but the callback is still invoked.
+     *
+     * @param dockable     The dockable whose enclosing column is to be resized. It must
+     *                     be on the right-hand side of the split.
+     * @param width        The desired width of the column, in pixels.
+     * @param afterApplied An optional callback to run after the divider has been moved,
+     *                     or {@code null}.
+     */
+    private void setEastWidth(Component dockable, int width, Runnable afterApplied) {
+        for (Component p = dockable.getParent(); p != null; p = p.getParent()) {
+            if (p instanceof JSplitPane split
+                    && split.getOrientation() == JSplitPane.HORIZONTAL_SPLIT) {
+
+                Runnable apply = () -> {
+                    int location = split.getWidth() - width - split.getDividerSize();
+                    if (location > 0) {
+                        split.setResizeWeight(1.0);
+                        split.setDividerLocation(location);
+                    }
+                    if (afterApplied != null) {
+                        // let Swing apply the position before capturing it
+                        SwingUtilities.invokeLater(afterApplied);
+                    }
+                };
+
+                if (split.getWidth() > 0) {
+                    apply.run();
+                } else {
+                    split.addComponentListener(new java.awt.event.ComponentAdapter() {
+                        @Override
+                        public void componentResized(java.awt.event.ComponentEvent e) {
+                            if (split.getWidth() > 0) {
+                                split.removeComponentListener(this);
+                                SwingUtilities.invokeLater(apply);
+                            }
+                        }
+                    });
+                }
+                return;
+            }
+        }
+    }
+
     private InfoPanel createInfoPanel() {
         return new InfoPanel(view, customBiomeManager);
     }
@@ -3061,8 +3248,7 @@ public final class App extends JFrame implements BrushControl,
     }
 
     private JPanel createToolPanel() {
-        JPanel toolPanel = new JPanel();
-        toolPanel.setLayout(new GridLayout(0, 4));
+        JPanel toolPanel = new JPanel(new AutoColumnsLayout(1, 1));
         // TODO: use function keys as accelerators?
         toolPanel.add(createButtonForOperation(new SprayPaint(view), 'r'));
         toolPanel.add(createButtonForOperation(new Pencil(view), 'p'));
@@ -3164,15 +3350,15 @@ public final class App extends JFrame implements BrushControl,
         clearSelectionButton.putClientProperty(KEY_HELP_KEY, "Operation/ClearSelection");
         toolPanel.add(clearSelectionButton);
 
-        while ((toolPanel.getComponentCount() % 4) != 0) {
-            toolPanel.add(Box.createGlue());
-        }
         for (Operation operation: operations) {
             operation.setView(view);
             toolPanel.add(createButtonForOperation(operation));
         }
 
-        return toolPanel;
+        JPanel container = new JPanel(new BorderLayout());
+        container.add(toolPanel, BorderLayout.NORTH);
+        return container;
+
     }
 
     private JPanel createToolSettingsPanel() {
@@ -3183,20 +3369,19 @@ public final class App extends JFrame implements BrushControl,
     private JPanel createLayerPanel() {
         final JPanel layerPanel = new JPanel();
         layerPanel.setLayout(new GridBagLayout());
+
         GridBagConstraints constraints = new GridBagConstraints();
         constraints.insets = new Insets(1, 1, 1, 1);
 
-        JideLabel label = new JideLabel("Show");
-        label.setOrientation(SwingConstants.VERTICAL);
-        label.setClockwise(false);
+        JLabel label = new VerticalLabel("Show");
         label.setMinimumSize(label.getPreferredSize());
         constraints.anchor = GridBagConstraints.SOUTH;
         layerPanel.add(label, constraints);
-        label = new JideLabel("Solo");
-        label.setOrientation(SwingConstants.VERTICAL);
-        label.setClockwise(false);
+
+        label = new VerticalLabel("Solo");
         label.setMinimumSize(label.getPreferredSize());
-        layerPanel.add(label, constraints);
+        layerPanel.add(label, constraints);;
+
         constraints.gridwidth = GridBagConstraints.REMAINDER;
         constraints.weightx = 1.0;
         layerPanel.add(new JLabel(), constraints);
@@ -3576,6 +3761,8 @@ public final class App extends JFrame implements BrushControl,
         buttonPanel.add(addCustomTerrainButton);
         terrainPanel.add(buttonPanel, constraints);
 
+        terrainPanel.putClientProperty(KEY_ICON, ICON_GRASS);
+
         return terrainPanel;
     }
     
@@ -3589,63 +3776,48 @@ public final class App extends JFrame implements BrushControl,
 
         return customTerrainPanel;
     }
-    
+
     private JPanel createBrushPanel() {
-        JPanel optionsPanel = new JPanel();
-        optionsPanel.setLayout(new GridBagLayout());
-        JPanel brushPanel = new JPanel(new GridLayout(0, 3));
-        brushPanel.add(createBrushButton(SymmetricBrush.SPIKE_CIRCLE));
-        brushPanel.add(createBrushButton(SymmetricBrush.SPIKE_SQUARE));
-        brushPanel.add(createBrushButton(new BitmapBrush(App.class.getResourceAsStream("resources/brush_noise.png"), strings.getString("noise"))));
+        Brush[] brushes = {
+                SymmetricBrush.SPIKE_CIRCLE,    SymmetricBrush.SPIKE_SQUARE,    createBitmapBrush("brush_noise.png", "noise"),
+                SymmetricBrush.LINEAR_CIRCLE,   SymmetricBrush.LINEAR_SQUARE,   createBitmapBrush("brush_cracked_earth.png", "cracks"),
+                SymmetricBrush.COSINE_CIRCLE,   SymmetricBrush.COSINE_SQUARE,   SymmetricBrush.CONSTANT_CIRCLE,
+                SymmetricBrush.PLATEAU_CIRCLE,  SymmetricBrush.PLATEAU_SQUARE,  SymmetricBrush.CONSTANT_SQUARE,
+                SymmetricBrush.DOME_CIRCLE,     SymmetricBrush.DOME_SQUARE
+        };
 
-        brushPanel.add(createBrushButton(SymmetricBrush.LINEAR_CIRCLE));
-        brushPanel.add(createBrushButton(SymmetricBrush.LINEAR_SQUARE));
-        brushPanel.add(createBrushButton(new BitmapBrush(App.class.getResourceAsStream("resources/brush_cracked_earth.png"), strings.getString("cracks"))));
-        
-        brushPanel.add(createBrushButton(SymmetricBrush.COSINE_CIRCLE));
-        brushPanel.add(createBrushButton(SymmetricBrush.COSINE_SQUARE));
-        brushPanel.add(createBrushButton(SymmetricBrush.CONSTANT_CIRCLE));
+        JPanel container = new JPanel(new BorderLayout());
 
-        brushPanel.add(createBrushButton(SymmetricBrush.PLATEAU_CIRCLE));
-        brushPanel.add(createBrushButton(SymmetricBrush.PLATEAU_SQUARE));
-        brushPanel.add(createBrushButton(SymmetricBrush.CONSTANT_SQUARE));
-        
-        brushPanel.add(createBrushButton(SymmetricBrush.DOME_CIRCLE));
-        brushPanel.add(createBrushButton(SymmetricBrush.DOME_SQUARE));
-        
-        GridBagConstraints constraints = new GridBagConstraints();
-        constraints.gridwidth = GridBagConstraints.REMAINDER;
-        constraints.anchor = GridBagConstraints.FIRST_LINE_START;
-        constraints.weightx = 1.0;
-        constraints.insets = new Insets(1, 1, 1, 1);
-        optionsPanel.add(brushPanel, constraints);
+        JPanel brushPanel = new JPanel(new AutoColumnsLayout(3, 3));
+        for (Brush brush : brushes) {
+            brushPanel.add(createBrushButton(brush));
+        }
+        container.add(brushPanel, BorderLayout.NORTH);
 
-        optionsPanel.putClientProperty(KEY_ICON, createBrushThumbnail(SymmetricBrush.COSINE_CIRCLE, Math.round(16 * getUIScale())));
+        container.putClientProperty(KEY_ICON,
+                createBrushThumbnail(SymmetricBrush.COSINE_CIRCLE, Math.round(16 * getUIScale())));
+        return container;
+    }
 
-        return optionsPanel;
+    private BitmapBrush createBitmapBrush(String resource, String stringKey) {
+        return new BitmapBrush(App.class.getResourceAsStream("resources/" + resource),
+                strings.getString(stringKey));
     }
 
     private JPanel createCustomBrushPanel(String title, BrushGroup brushGroup) {
-        JPanel customBrushesPanel = new JPanel();
-        customBrushesPanel.setLayout(new GridBagLayout());
-        JPanel customBrushPanel = new JPanel(new GridLayout(0, 3));
-        for (Brush customBrush: brushGroup.brushes) {
+        JPanel customBrushesPanel = new JPanel(new BorderLayout());
+        JPanel customBrushPanel = new JPanel(new AutoColumnsLayout(1, 1));
+        customBrushPanel.setBorder(BorderFactory.createEmptyBorder(1, 1, 1, 1));
+        for (Brush customBrush : brushGroup.brushes) {
             customBrushPanel.add(createBrushButton(customBrush));
         }
-        
-        GridBagConstraints constraints = new GridBagConstraints();
-        constraints.gridwidth = GridBagConstraints.REMAINDER;
-        constraints.anchor = GridBagConstraints.FIRST_LINE_START;
-        constraints.weightx = 1.0;
-        constraints.insets = new Insets(1, 1, 1, 1);
-        customBrushesPanel.add(customBrushPanel, constraints);
+        customBrushesPanel.add(customBrushPanel, BorderLayout.NORTH);
 
         if (brushGroup.icon != null) {
             customBrushesPanel.putClientProperty(KEY_ICON, new ImageIcon(scaleIcon(brushGroup.icon, 16)));
         } else {
             customBrushesPanel.putClientProperty(KEY_ICON, createScaledLetterIcon(title.charAt(0), darkMode ? WHITE : BLACK));
         }
-
         return customBrushesPanel;
     }
     
@@ -5310,7 +5482,7 @@ public final class App extends JFrame implements BrushControl,
         setEnabled(removeCeilingMenuItem, anchor.invert || (world.isDimensionPresent(new Anchor(anchor.dim, anchor.role, true, 0))));
         final boolean biomesSupported = (! anchor.invert) && platform.capabilities.contains(BIOMES) || platform.capabilities.contains(BIOMES_3D) || platform.capabilities.contains(NAMED_BIOMES);
         setEnabled(Biome.INSTANCE, biomesSupported, "Biomes not supported by format " + platform);
-        setEnabled(biomesPanelFrame, biomesSupported);
+        setEnabled(biomesDockable, biomesSupported);
         // TODO deselect biomes panel if it was selected
         if ((anchor.dim == DIM_NORMAL) && (anchor.role != MASTER)) {
             setEnabled(setSpawnPointToggleButton, platform.capabilities.contains(SET_SPAWN_POINT));
@@ -5470,7 +5642,9 @@ public final class App extends JFrame implements BrushControl,
             customTerrainPanel.remove(customMaterialButtons[index]);
             customMaterialButtons[index] = null;
             if (Terrain.getConfiguredCustomMaterialCount() == 0) {
-                dockingManager.removeFrame("customTerrain");
+                Dockable customDockableTerrain = getDockable("customTerrain");
+                Docking.undock(customDockableTerrain);
+                Docking.deregisterDockable(customDockableTerrain);
                 customTerrainPanel = null;
             } else {
                 customTerrainPanel.validate();
@@ -5495,7 +5669,7 @@ public final class App extends JFrame implements BrushControl,
             while (customTerrainPanel.getComponentCount() > 1) {
                 customTerrainPanel.remove(0);
             }
-            dockingManager.removeFrame("customTerrain");
+            removeDockable("customTerrain");
             customTerrainPanel = null;
         }
     }
@@ -6582,40 +6756,86 @@ public final class App extends JFrame implements BrushControl,
             setRotation(brushRotationSlider.getValue() + 90);
         }
     };
-    
-    private final BetterAction ACTION_RESET_DOCKS = new BetterAction("resetDockLayout", "Reset current and default") {
-        @Override
-        protected void performAction(ActionEvent e) {
-            DesktopUtils.beep();
-            if (JOptionPane.showConfirmDialog(App.this, "Are you sure you want to reset the workspace?", "Confirm Workspace Reset", YES_NO_OPTION) == YES_OPTION) {
-                dockingManager.resetToDefault();
-                Configuration config = Configuration.getInstance();
-                config.setDefaultJideLayoutData(null);
-                ACTION_LOAD_LAYOUT.setEnabled(false);
-            }
-        }
-    };
 
-    private final BetterAction ACTION_RESET_ALL_DOCKS = new BetterAction("resetAllDockLayout", "Reset current, default and all saved worlds") {
-        @Override
-        protected void performAction(ActionEvent e) {
-            DesktopUtils.beep();
-            if (JOptionPane.showConfirmDialog(App.this, "Are you sure you want to reset the workspace for all worlds?", "Confirm Workspace Reset", YES_NO_OPTION) == YES_OPTION) {
-                dockingManager.resetToDefault();
-                Configuration config = Configuration.getInstance();
-                config.setDefaultJideLayoutData(null);
-                config.setJideLayoutData(null);
-                ACTION_LOAD_LAYOUT.setEnabled(false);
-            }
+    private void resetDockLayout() {
+        if (initialDockingLayout == null) {
+            logger.error("Initial docking layout is not available");
+            return;
         }
-    };
+
+        try {
+            DockingAPI docking = Docking.getSingleInstance();
+
+            ApplicationLayout layout = docking.getLayoutPersistence()
+                    .loadApplicationLayoutFromInputStream(
+                            new ByteArrayInputStream(initialDockingLayout));
+
+            docking.getDockingState().restoreApplicationLayout(layout);
+
+        } catch (Exception e) {
+            logger.error("Could not reset docking layout", e);
+        }
+    }
+
+    private final BetterAction ACTION_RESET_DOCKS =
+            new BetterAction("resetDockLayout", "Reset current and default") {
+                @Override
+                protected void performAction(ActionEvent e) {
+                    DesktopUtils.beep();
+                    if (JOptionPane.showConfirmDialog(
+                            App.this,
+                            "Are you sure you want to reset the workspace?",
+                            "Confirm Workspace Reset",
+                            JOptionPane.YES_NO_OPTION) == JOptionPane.YES_OPTION) {
+
+                        resetDockLayout();
+
+                        Configuration config = Configuration.getInstance();
+                        config.setDefaultJideLayoutData(null);
+                        ACTION_LOAD_LAYOUT.setEnabled(false);
+                    }
+                }
+            };
+
+    private final BetterAction ACTION_RESET_ALL_DOCKS =
+            new BetterAction("resetAllDockLayout", "Reset current, default and all saved worlds") {
+                @Override
+                protected void performAction(ActionEvent e) {
+                    DesktopUtils.beep();
+                    if (JOptionPane.showConfirmDialog(
+                            App.this,
+                            "Are you sure you want to reset the workspace for all worlds?",
+                            "Confirm Workspace Reset",
+                            JOptionPane.YES_NO_OPTION) == JOptionPane.YES_OPTION) {
+
+                        resetDockLayout();
+
+                        Configuration config = Configuration.getInstance();
+                        config.setDefaultJideLayoutData(null);
+                        config.setJideLayoutData(null);
+                        ACTION_LOAD_LAYOUT.setEnabled(false);
+                    }
+                }
+            };
 
     private final BetterAction ACTION_LOAD_LAYOUT = new BetterAction("loadDockLayout", "Load workspace layout") {
         @Override
         protected void performAction(ActionEvent e) {
             Configuration config = Configuration.getInstance();
+
             if (config.getDefaultJideLayoutData() != null) {
-                dockingManager.loadLayoutFrom(new ByteArrayInputStream(config.getDefaultJideLayoutData()));
+                try {
+                    DockingAPI docking = Docking.getSingleInstance();
+                    ApplicationLayout layout = docking.getLayoutPersistence()
+                            .loadApplicationLayoutFromInputStream(
+                                    new ByteArrayInputStream(config.getDefaultJideLayoutData()));
+
+                    docking.getDockingState().restoreApplicationLayout(layout);
+
+                } catch (Exception ex) {
+                    logger.error("Could not load workspace layout", ex);
+                    showInfo(App.this, "Workspace layout", "Could not load workspace layout");
+                }
             }
         }
     };
@@ -6624,9 +6844,21 @@ public final class App extends JFrame implements BrushControl,
         @Override
         protected void performAction(ActionEvent e) {
             Configuration config = Configuration.getInstance();
-            config.setDefaultJideLayoutData(dockingManager.getLayoutRawData());
-            ACTION_LOAD_LAYOUT.setEnabled(true);
-            showInfo(App.this, "Workspace layout saved", "Workspace layout saved");
+
+            try {
+                DockingAPI docking = Docking.getSingleInstance();
+                ApplicationLayout layout = docking.getDockingState().getApplicationLayout();
+                ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+
+                docking.getLayoutPersistence().saveLayoutToOutputStream(outputStream, layout);
+                config.setDefaultJideLayoutData(outputStream.toByteArray());
+
+                ACTION_LOAD_LAYOUT.setEnabled(true);
+                showInfo(App.this, "Workspace layout saved", "Workspace layout saved");
+
+            } catch (Exception ex) {
+                logger.error("Could not save workspace layout", ex);
+            }
         }
     };
 
@@ -6711,7 +6943,6 @@ public final class App extends JFrame implements BrushControl,
     final JToggleButton[] customMaterialButtons = new JToggleButton[CUSTOM_TERRAIN_COUNT];
 
     WorldPainter view;
-    DockingManager dockingManager;
     Paint paint = PaintFactory.NULL_PAINT;
     Set<Layer> hiddenLayers = new HashSet<>();
     Layer soloLayer;
@@ -6760,7 +6991,7 @@ public final class App extends JFrame implements BrushControl,
     private ThreeDeeFrame threeDeeFrame;
     private BiomesViewerFrame biomesViewerFrame;
     private BiomesPanel biomesPanel;
-    private DockableFrame biomesPanelFrame;
+    private DockablePanel biomesDockable, brushesDockable, layersDockable, toolSettingsDockable, canvasDockable;
     private Filter filter, toolFilter;
     private boolean hideAbout, hidePreferences, hideExit;
     private PaintUpdater paintUpdater = () -> {
@@ -6846,6 +7077,8 @@ public final class App extends JFrame implements BrushControl,
     private static final Icon ICON_BIOMES               = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/deciduous_trees_pattern.png");
     private static final Icon ICON_LAYERS               = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/layers.png");
     private static final Icon ICON_NO_TERRAIN           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/edit_selection.png");
+    private static final Icon ICON_GRASS                = IconUtils.scaleIcon(IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/grass.png"), 16);
+
 
     private static final String CUSTOM_BRUSHES_DEFAULT_TITLE = "Custom Brushes";
 
@@ -6876,7 +7109,7 @@ public final class App extends JFrame implements BrushControl,
         }
         
         private final int percentage;
-            }
+    }
 
     interface PaintUpdater {
         void updatePaint();
@@ -7034,4 +7267,49 @@ public final class App extends JFrame implements BrushControl,
     }
 
     public enum TerrainMode { SHOW_TERRAIN, HIDE_TERRAIN, DEFAULT_COLOUR_RAMP, DEFAULT_GREYSCALE_RAMP }
+
+    /**
+     * Removes the dockable with the specified persistent ID from the workspace.
+     *
+     * <p>The dockable is first undocked from its current location and then deregistered
+     * from ModernDocking, so that its persistent ID is freed and it no longer appears in
+     * saved layouts. If no dockable with that ID is registered, this method does nothing.
+     *
+     * @param persistentID The persistent ID of the dockable to remove. Must not be
+     *                     {@code null}.
+     */
+    public void removeDockable(String persistentID) {
+        Dockable dockable = getDockable(persistentID);
+        if (dockable != null) {
+            Docking.undock(dockable);
+            Docking.deregisterDockable(dockable);
+
+        }
+    }
+
+    /**
+     * Looks up a registered dockable by its persistent ID.
+     *
+     * @param persistentID The persistent ID to look for. Must not be {@code null}.
+     * @return The dockable with the specified persistent ID, or {@code null} if no
+     *         registered dockable has that ID.
+     */
+    public Dockable getDockable(String persistentID) {
+        for (Dockable dockable : Docking.getDockables()) {
+            if (persistentID.equals(dockable.getPersistentID())) {
+                return dockable;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns the dockable containing the main world canvas (the map view).
+     *
+     * @return The canvas dockable. This is the central dockable of the workspace, which
+     *         cannot be closed or floated by the user.
+     */
+    public DockablePanel getCanvasDockable() {
+        return canvasDockable;
+    }
 }
