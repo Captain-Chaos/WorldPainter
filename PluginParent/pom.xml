@@ -48,10 +48,6 @@
                     <artifactId>WPDynmapPreviewer</artifactId>
                 </exclusion>
                 <exclusion>
-                    <groupId>com.jidesoft</groupId>
-                    <artifactId>*</artifactId>
-                </exclusion>
-                <exclusion>
                     <groupId>org.netbeans.swing</groupId>
                     <artifactId>laf-dark</artifactId>
                 </exclusion>

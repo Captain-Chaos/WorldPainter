@@ -2,8 +2,8 @@ package org.pepsoft.worldpainter;
 
 import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.AtomicDouble;
-import com.jidesoft.docking.DockContext;
-import com.jidesoft.docking.DockableFrame;
+import io.github.andrewauclair.moderndocking.DockingRegion;
+import io.github.andrewauclair.moderndocking.app.Docking;
 import org.jetbrains.annotations.NotNull;
 import org.pepsoft.minecraft.Material;
 import org.pepsoft.util.DesktopUtils;
@@ -23,6 +23,7 @@ import org.pepsoft.worldpainter.layers.tunnel.TunnelLayerDialog;
 import org.pepsoft.worldpainter.operations.PaintOperation;
 import org.pepsoft.worldpainter.painting.LayerPaint;
 import org.pepsoft.worldpainter.palettes.Palette;
+import org.pepsoft.worldpainter.palettes.PaletteDockable;
 import org.pepsoft.worldpainter.palettes.PaletteManager;
 import org.pepsoft.worldpainter.plugins.CustomLayerProvider;
 import org.pepsoft.worldpainter.plugins.WPPluginManager;
@@ -305,11 +306,11 @@ public class CustomLayerController implements PropertyChangeListener {
             }
             // Find out which palette the button is on
             Container parent = addLayerButton.getParent();
-            while ((parent != null) && (! (parent instanceof DockableFrame))) {
+            while ((parent != null) && (! (parent instanceof PaletteDockable))) {
                 parent = parent.getParent();
             }
             if (parent != null) {
-                final String nameKey = ((DockableFrame) parent).getKey();
+                final String nameKey = ((PaletteDockable) parent).getPersistentID();
                 final String paletteName = nameKey.substring(nameKey.indexOf('.') + 1);
                 final JPopupMenu customLayerMenu = createCustomLayerMenu(paletteName);
                 customLayerMenu.show(addLayerButton, addLayerButton.getWidth(), 0);
@@ -332,10 +333,13 @@ public class CustomLayerController implements PropertyChangeListener {
 
         // Show the palette if it is not showing yet
         if (palette != null) {
-            app.dockingManager.addFrame(palette.getDockableFrame());
-            app.dockingManager.dockFrame(palette.getDockableFrame().getKey(), DockContext.DOCK_SIDE_WEST, 3);
+            Docking.dock(
+                    palette.getDockable(),
+                    app.getCanvasDockable(),
+                    DockingRegion.WEST
+            );
             if (activate) {
-                app.dockingManager.activateFrame(palette.getDockableFrame().getKey());
+                Docking.display(palette.getDockable().getPersistentID());
             }
             palette.addPropertyChangeListener(this);
         } else {
@@ -369,7 +373,7 @@ public class CustomLayerController implements PropertyChangeListener {
         if (palette.isEmpty()) {
             palette.removePropertyChangeListener(this);
             paletteManager.delete(palette);
-            app.dockingManager.removeFrame(palette.getDockableFrame().getKey());
+            app.removeDockable(palette.getDockable().getPersistentID());
         }
     }
 
@@ -875,7 +879,8 @@ public class CustomLayerController implements PropertyChangeListener {
     private void moveLayerToPalette(CustomLayer layer, Palette destPalette) {
         Palette srcPalette = paletteManager.move(layer, destPalette);
         if (srcPalette.isEmpty()) {
-            app.dockingManager.removeFrame(srcPalette.getDockableFrame().getKey());
+            app.removeDockable(srcPalette.getDockable().getPersistentID());
+            //app.dockingManager.removeFrame(srcPalette.getDockable().getKey());
             srcPalette.removePropertyChangeListener(this);
             paletteManager.delete(srcPalette);
         }
@@ -895,10 +900,13 @@ public class CustomLayerController implements PropertyChangeListener {
                 return;
             }
             Palette destPalette = paletteManager.create(name);
-            app.dockingManager.addFrame(destPalette.getDockableFrame());
-            app.dockingManager.dockFrame(destPalette.getDockableFrame().getKey(), DockContext.DOCK_SIDE_WEST, 3);
+            Docking.dock(
+                    destPalette.getDockable(),
+                    app.getCanvasDockable(),
+                    DockingRegion.WEST
+            );
             moveLayerToPalette(layer, destPalette);
-            app.dockingManager.activateFrame(destPalette.getDockableFrame().getKey());
+            Docking.display(destPalette.getDockable().getPersistentID());
             destPalette.addPropertyChangeListener(this);
         }
     }

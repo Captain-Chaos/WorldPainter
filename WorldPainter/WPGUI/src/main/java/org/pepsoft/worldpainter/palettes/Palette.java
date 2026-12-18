@@ -5,15 +5,13 @@
  */
 package org.pepsoft.worldpainter.palettes;
 
-import com.jidesoft.docking.DockContext;
-import com.jidesoft.docking.DockableFrame;
-import com.jidesoft.swing.JideLabel;
+import io.github.andrewauclair.moderndocking.Dockable;
 import org.jetbrains.annotations.NotNull;
 import org.pepsoft.util.IconUtils;
 import org.pepsoft.worldpainter.layers.CustomLayer;
 import org.pepsoft.worldpainter.layers.Layer;
-import org.pepsoft.worldpainter.util.DockableFrameBuilder;
 import org.pepsoft.worldpainter.util.LayoutUtils;
+import org.pepsoft.worldpainter.util.VerticalLabel;
 
 import javax.swing.*;
 import java.awt.*;
@@ -41,17 +39,16 @@ public class Palette {
         // Row: Show/Solo labels
         GridBagConstraints constraints = new GridBagConstraints();
         constraints.insets = new Insets(1, 1, 1, 1);
-        JideLabel label = new JideLabel("Show");
-        label.setOrientation(SwingConstants.VERTICAL);
-        label.setClockwise(false);
+
+        JLabel label = new VerticalLabel("Show");
         label.setMinimumSize(label.getPreferredSize());
         constraints.anchor = GridBagConstraints.SOUTH;
         panel.add(label, constraints);
-        label = new JideLabel("Solo");
-        label.setOrientation(SwingConstants.VERTICAL);
-        label.setClockwise(false);
+
+        label = new VerticalLabel("Solo");
         label.setMinimumSize(label.getPreferredSize());
         panel.add(label, constraints);
+
         constraints.gridwidth = GridBagConstraints.REMAINDER;
         constraints.weightx = 1.0;
         constraints.anchor = GridBagConstraints.NORTHEAST;
@@ -76,8 +73,11 @@ public class Palette {
         // Row: components provided to constructor
         LayoutUtils.addRowOfComponents(panel, constraints, buttonComponents);
 
-        dockableFrame = new DockableFrameBuilder(panel, name, DockContext.DOCK_SIDE_WEST, 3).withIcon(ICON_LAYERS).scrollable().build();
-        dockableFrame.setKey("customLayerPalette." + name);
+        paletteDockable = new PaletteDockable(
+                "customLayerPalette." + name,
+                name,
+                panel
+        );
     }
 
     public String getName() {
@@ -86,12 +86,13 @@ public class Palette {
 
     void setName(String name) {
         this.name = name;
-        for (CustomLayer layer: layers) {
+
+        for (CustomLayer layer : layers) {
             layer.setPalette(name);
         }
-        dockableFrame.setTitle(name);
-        dockableFrame.setTabTitle(name);
-        dockableFrame.setKey("customLayerPalette." + name);
+
+        paletteDockable.setTitle(name);
+        paletteDockable.setPersistentID("customLayerPalette." + name);
     }
 
     public List<CustomLayer> getLayers() {
@@ -105,8 +106,8 @@ public class Palette {
     public void setShow(boolean show) {
         this.show = show;
         showCheckBox.setSelected(show);
-        propertyChangeSupport.firePropertyChange("show", ! showCheckBox.isSelected(), showCheckBox.isSelected());
-        dockableFrame.setFrameIcon(solo ? ICON_SOLO : (show ? ICON_LAYERS : ICON_NOT_SHOWN));
+        propertyChangeSupport.firePropertyChange("show", !showCheckBox.isSelected(), showCheckBox.isSelected());
+        paletteDockable.setFrameIcon(solo ? ICON_SOLO : (show ? ICON_LAYERS : ICON_NOT_SHOWN));
     }
 
     public boolean isSolo() {
@@ -116,8 +117,8 @@ public class Palette {
     public void setSolo(boolean solo) {
         this.solo = solo;
         soloCheckBox.setSelected(solo);
-        propertyChangeSupport.firePropertyChange("solo", ! soloCheckBox.isSelected(), soloCheckBox.isSelected());
-        dockableFrame.setFrameIcon(solo ? ICON_SOLO : (show ? ICON_LAYERS : ICON_NOT_SHOWN));
+        propertyChangeSupport.firePropertyChange("solo", !soloCheckBox.isSelected(), soloCheckBox.isSelected());
+        paletteDockable.setFrameIcon(solo ? ICON_SOLO : (show ? ICON_LAYERS : ICON_NOT_SHOWN));
     }
 
     @SuppressWarnings("element-type-mismatch")
@@ -125,8 +126,8 @@ public class Palette {
         return layers.contains(layer);
     }
 
-    public DockableFrame getDockableFrame() {
-        return dockableFrame;
+    public Dockable getDockable() {
+        return paletteDockable;
     }
 
     public void addPropertyChangeListener(PropertyChangeListener listener) {
@@ -161,7 +162,7 @@ public class Palette {
             return null;
         }
     }
-    
+
     void activate(CustomLayer layer) {
         ((JToggleButton) layerButtonComponents.get(layer).get(2)).setSelected(true);
     }
@@ -169,13 +170,13 @@ public class Palette {
     void deactivate(CustomLayer layer) {
         ((JToggleButton) layerButtonComponents.get(layer).get(2)).setSelected(false);
     }
-    
+
     public boolean isEmpty() {
         return layers.isEmpty();
     }
-    
+
     private void editPalette(ActionEvent event) {
-        final EditPaletteDialog dialog = new EditPaletteDialog(getWindowAncestor(dockableFrame), paletteManager, this);
+        final EditPaletteDialog dialog = new EditPaletteDialog(getWindowAncestor(paletteDockable), paletteManager, this);
         dialog.setVisible(true);
     }
 
@@ -196,7 +197,7 @@ public class Palette {
     private final JPanel panel;
     private final List<CustomLayer> layers = new ArrayList<>();
     private final Map<CustomLayer, List<Component>> layerButtonComponents = new HashMap<>();
-    private final DockableFrame dockableFrame;
+    private final PaletteDockable paletteDockable;
     private final JCheckBox showCheckBox, soloCheckBox;
     private final PaletteManager paletteManager;
     private final PropertyChangeSupport propertyChangeSupport = new PropertyChangeSupport(this);
